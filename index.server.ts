@@ -20,6 +20,7 @@ import {
   loadAudioRpc,
   loadDataRpc,
   loadImageRpc,
+  mcpInspectToolsRpc,
   mcpOAuthLogoutRpc,
   mcpOAuthStartRpc,
   mcpOAuthStatusRpc,
@@ -71,6 +72,7 @@ import {
   sketchFontDataUrl,
 } from "./server/data-source";
 import { buildMcpServerConfig, startMcpBridge, type McpBridgeHandle } from "./server/mcp-bridge";
+import { inspectBuiltinGenuiTools, inspectMcpServerTools } from "./server/mcp-inspect";
 import {
   clearMcpOAuthToken,
   getMcpOAuthStatusesWithProbe,
@@ -153,23 +155,25 @@ export default function contribute(server: PluginServerContext) {
     return found.ok ? found.image : null;
   };
 
+  const mcpDeps = {
+    webLookups: () => webLookupsEnabled,
+    extraFolders: () => extraFoldersList,
+    examples: (components: readonly string[]) => examplesReport(components),
+    checkUi: (spec: string, ctx: { cwd?: string | null; storageDir?: string | null }) =>
+      checkSpec(
+        spec,
+        (req) => loadScopedFile(ctx.cwd ?? null, ctx.storageDir ?? null, req.path, req),
+        findImage,
+      ),
+    webSearch: (query: string, limit?: number) => runWebSearch(query, limit),
+    webFetch: (url: string, maxChars?: number, offset?: number) => runWebFetch(url, maxChars, offset),
+    skillsSearch: (query?: string, limit?: number, cwd?: string | null) => searchSkillsForMcp(query, limit, cwd),
+    skillsRead: (name: string, cwd?: string | null) => readSkillForMcp(name, cwd),
+  };
+
   let bridgePromise: Promise<McpBridgeHandle> | null = null;
   const ensureMcpBridge = (): Promise<McpBridgeHandle> => {
-    bridgePromise ??= startMcpBridge({
-      webLookups: () => webLookupsEnabled,
-      extraFolders: () => extraFoldersList,
-      examples: (components) => examplesReport(components),
-      checkUi: (spec, ctx) =>
-        checkSpec(
-          spec,
-          (req) => loadScopedFile(ctx.cwd ?? null, ctx.storageDir ?? null, req.path, req),
-          findImage,
-        ),
-      webSearch: (query, limit) => runWebSearch(query, limit),
-      webFetch: (url, maxChars, offset) => runWebFetch(url, maxChars, offset),
-      skillsSearch: (query, limit, cwd) => searchSkillsForMcp(query, limit, cwd),
-      skillsRead: (name, cwd) => readSkillForMcp(name, cwd),
-    }).catch((err) => {
+    bridgePromise ??= startMcpBridge(mcpDeps).catch((err) => {
       bridgePromise = null;
       throw err;
     });
@@ -490,6 +494,22 @@ export default function contribute(server: PluginServerContext) {
   server.handle(mcpOAuthLogoutRpc, ({ url }) => ({
     cleared: clearMcpOAuthToken(url),
   }));
+
+  server.handle(mcpInspectToolsRpc, async ({ serverName }) => {
+    if (serverName === GENUI_MCP_SERVER_NAME) {
+      return inspectBuiltinGenuiTools(mcpDeps);
+    }
+    const current = await settings.read();
+    if (current.status !== "ready") {
+      return { ok: false as const, error: "Settings are not ready yet." };
+    }
+    const allServers = resolveEnabledCustomMcpServers(current.values.customMcpServersJson, [], process.env);
+    const cfg = allServers[serverName];
+    if (!cfg) {
+      return { ok: false as const, error: `MCP server "${serverName}" not found.` };
+    }
+    return inspectMcpServerTools(cfg);
+  });
 
   server.handle(skillsSaveRpc, (input) => saveLocalSkill(input));
   server.handle(skillsDeleteRpc, ({ path: skillPath }) => deleteLocalSkill(skillPath));

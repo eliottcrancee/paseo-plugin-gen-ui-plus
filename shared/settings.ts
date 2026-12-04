@@ -242,11 +242,13 @@ export function resolveCustomMcpOAuthConfigs(
 
 /**
  * Serializes `servers` back into `{ mcpServers: ... }` JSON while preserving
- * any per-server `oauth` blocks present in `existingRawJson`.
+ * any per-server `oauth` blocks present in `existingRawJson`, optionally
+ * applying `oauthOverrides` (`null` clears a server's `oauth` block).
  */
 export function serializeCustomMcpServers(
   servers: Readonly<Record<string, McpServerConfig>>,
   existingRawJson = "",
+  oauthOverrides?: Readonly<Record<string, CustomMcpOAuthConfig | null>>,
 ): string {
   const entries = Object.entries(servers);
   if (entries.length === 0) return "";
@@ -272,8 +274,23 @@ export function serializeCustomMcpServers(
 
   const out: Record<string, unknown> = {};
   for (const [name, config] of entries) {
-    const preservedOAuth = existingOAuth.get(name);
-    out[name] = preservedOAuth ? { ...config, oauth: preservedOAuth } : config;
+    let oauthBlock: Record<string, unknown> | undefined;
+    if (oauthOverrides && Object.hasOwn(oauthOverrides, name)) {
+      const override = oauthOverrides[name];
+      if (override) {
+        const clean: Record<string, unknown> = {};
+        if (override.clientId?.trim()) clean.clientId = override.clientId.trim();
+        if (override.clientSecret?.trim()) clean.clientSecret = override.clientSecret.trim();
+        if (override.callbackHost) clean.callbackHost = override.callbackHost;
+        if (override.callbackPort) clean.callbackPort = override.callbackPort;
+        if (override.callbackPath?.trim()) clean.callbackPath = override.callbackPath.trim();
+        if (override.scope?.trim()) clean.scope = override.scope.trim();
+        if (Object.keys(clean).length > 0) oauthBlock = clean;
+      }
+    } else {
+      oauthBlock = existingOAuth.get(name);
+    }
+    out[name] = oauthBlock ? { ...config, oauth: oauthBlock } : config;
   }
   return JSON.stringify({ mcpServers: out }, null, 2);
 }

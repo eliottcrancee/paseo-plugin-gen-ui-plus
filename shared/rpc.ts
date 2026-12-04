@@ -382,6 +382,14 @@ export const skillReposToggleModeRpc = defineRpc({
   ]),
 });
 
+export const pluginUpdateCommitSchema = z.object({
+  sha: z.string(),
+  message: z.string(),
+  date: z.string().nullable(),
+});
+
+export type PluginUpdateCommitDto = z.infer<typeof pluginUpdateCommitSchema>;
+
 export const pluginUpdateInfoSchema = z.object({
   currentVersion: z.string(),
   latestVersion: z.string().nullable(),
@@ -392,6 +400,8 @@ export const pluginUpdateInfoSchema = z.object({
   hasUpdate: z.boolean(),
   repoUrl: z.string(),
   checkedAt: z.number(),
+  commitsBehind: z.number().optional(),
+  changelog: z.array(pluginUpdateCommitSchema).optional(),
   error: z.string().optional(),
 });
 
@@ -444,6 +454,33 @@ export const mcpOAuthLogoutRpc = defineRpc({
     url: z.string().min(1).max(2048),
   }),
   output: z.object({ cleared: z.boolean() }),
+});
+
+export const mcpToolTokenEntrySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  tokens: z.number(),
+});
+
+export type McpToolTokenEntry = z.infer<typeof mcpToolTokenEntrySchema>;
+
+export const mcpInspectToolsRpc = defineRpc({
+  name: "genui.mcp_inspect_tools",
+  input: z.object({
+    serverName: z.string().min(1).max(128),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      toolCount: z.number(),
+      totalTokens: z.number(),
+      tools: z.array(mcpToolTokenEntrySchema),
+    }),
+    z.object({
+      ok: z.literal(false),
+      error: z.string(),
+    }),
+  ]),
 });
 
 export const genuiBlockDataSchema = z.object({

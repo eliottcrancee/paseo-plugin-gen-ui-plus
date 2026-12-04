@@ -91,5 +91,8 @@ describe("custom MCP server settings", () => {
       callbackPort: 19876,
       callbackPath: "/oauth/callback",
     });
+
+    const clearedJson = serializeCustomMcpServers(parsed.servers, updatedJson, { snowflake: null });
+    expect(resolveCustomMcpOAuthConfigs(clearedJson).snowflake).toBeUndefined();
   });
 });

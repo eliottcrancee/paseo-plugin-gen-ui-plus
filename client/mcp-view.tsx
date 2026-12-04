@@ -1,21 +1,45 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc, useSettings } from "@getpaseo/plugin/client";
-import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
+import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import type { McpServerConfig } from "@getpaseo/protocol/agent-types";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
+  mcpInspectToolsRpc,
   mcpOAuthLogoutRpc,
   mcpOAuthStartRpc,
   mcpOAuthStatusRpc,
   type McpOAuthStatusEntry,
+  type McpToolTokenEntry,
 } from "../shared/rpc";
-import { genuiSettings, parseCustomMcpServers, serializeCustomMcpServers } from "../shared/settings";
+import {
+  genuiSettings,
+  parseCustomMcpServers,
+  resolveCustomMcpOAuthConfigs,
+  serializeCustomMcpServers,
+  type CustomMcpOAuthConfig,
+} from "../shared/settings";
 
 type ServerType = "http" | "stdio" | "sse";
 
+type InspectState =
+  | { readonly status: "loading" }
+  | { readonly status: "ok"; readonly toolCount: number; readonly totalTokens: number; readonly tools: readonly McpToolTokenEntry[] }
+  | { readonly status: "error"; readonly error: string };
+
 const EMPTY_OAUTH_STATUSES: Record<string, McpOAuthStatusEntry> = {};
+
+function formatTokens(n: number): string {
+  if (n >= 1000) return `~${(n / 1000).toFixed(1)}k tok`;
+  return `~${n} tok`;
+}
+
+function tokenToneColor(tokens: number, theme: PluginTheme): string {
+  if (tokens >= 8000) return theme.colors.statusDanger;
+  if (tokens >= 2500) return theme.colors.statusWarning;
+  return theme.colors.foregroundMuted;
+}
 
 export function McpServersView({ theme }: { theme: PluginTheme }) {
   const settings = useSettings(genuiSettings);
@@ -24,15 +48,31 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
   const fetchOAuthStatus = useRpc(mcpOAuthStatusRpc);
   const startOAuth = useRpc(mcpOAuthStartRpc);
   const logoutOAuth = useRpc(mcpOAuthLogoutRpc);
+  const inspectTools = useRpc(mcpInspectToolsRpc);
 
-  // Quick "+ Add server" form state
+  // Add / Edit server form state
   const [showAdd, setShowAdd] = useState(false);
+  const [editingName, setEditingName] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [type, setType] = useState<ServerType>("http");
   const [url, setUrl] = useState("");
   const [authHeader, setAuthHeader] = useState("");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
+
+  // Optional Static OAuth fields (for servers without DCR, e.g. Snowflake, Entra ID)
+  const [showStaticOAuth, setShowStaticOAuth] = useState(false);
+  const [oauthClientId, setOAuthClientId] = useState("");
+  const [oauthClientSecret, setOAuthClientSecret] = useState("");
+  const [oauthCallbackHost, setOAuthCallbackHost] = useState<"127.0.0.1" | "localhost">("127.0.0.1");
+  const [oauthCallbackPort, setOAuthCallbackPort] = useState("19876");
+  const [oauthCallbackPath, setOAuthCallbackPath] = useState("/oauth/callback");
+  const [oauthScope, setOAuthScope] = useState("");
+
+  // Tool & token inspection state per server
+  const [inspections, setInspections] = useState<Record<string, InspectState>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [inspectingAll, setInspectingAll] = useState(false);
 
   // Raw JSON editor state
   const [showJson, setShowJson] = useState(false);
@@ -46,6 +86,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
 
   const savedJson = settings.status === "ready" ? settings.values.customMcpServersJson : "";
   const savedParsed = useMemo(() => parseCustomMcpServers(savedJson), [savedJson]);
+  const savedOAuthConfigs = useMemo(() => resolveCustomMcpOAuthConfigs(savedJson), [savedJson]);
   const rawDraft = jsonDraft ?? savedJson;
   const draftParsed = useMemo(() => parseCustomMcpServers(rawDraft), [rawDraft]);
 
@@ -192,7 +233,112 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     });
   };
 
-  const addServer = () => {
+  const resetForm = () => {
+    setEditingName(null);
+    setName("");
+    setType("http");
+    setUrl("");
+    setAuthHeader("");
+    setCommand("");
+    setArgsText("");
+    setShowStaticOAuth(false);
+    setOAuthClientId("");
+    setOAuthClientSecret("");
+    setOAuthCallbackHost("127.0.0.1");
+    setOAuthCallbackPort("19876");
+    setOAuthCallbackPath("/oauth/callback");
+    setOAuthScope("");
+  };
+
+  const openAddForm = () => {
+    if (showAdd && editingName === null) {
+      setShowAdd(false);
+      resetForm();
+      return;
+    }
+    resetForm();
+    setShowAdd(true);
+  };
+
+  const openEditForm = (serverName: string) => {
+    const cfg = servers[serverName];
+    if (!cfg) return;
+    setEditingName(serverName);
+    setName(serverName);
+    setType(cfg.type);
+    if (cfg.type === "stdio") {
+      setCommand(cfg.command);
+      setArgsText((cfg.args ?? []).join(" "));
+      setUrl("");
+      setAuthHeader("");
+      setShowStaticOAuth(false);
+    } else {
+      setUrl(cfg.url);
+      const authKey = Object.keys(cfg.headers ?? {}).find((k) => k.toLowerCase() === "authorization");
+      setAuthHeader(authKey ? cfg.headers?.[authKey] ?? "" : "");
+      setCommand("");
+      setArgsText("");
+      const existingOAuth = savedOAuthConfigs[serverName];
+      if (existingOAuth) {
+        setShowStaticOAuth(true);
+        setOAuthClientId(existingOAuth.clientId ?? "");
+        setOAuthClientSecret(existingOAuth.clientSecret ?? "");
+        setOAuthCallbackHost(existingOAuth.callbackHost ?? "127.0.0.1");
+        setOAuthCallbackPort(existingOAuth.callbackPort ? String(existingOAuth.callbackPort) : "19876");
+        setOAuthCallbackPath(existingOAuth.callbackPath ?? "/oauth/callback");
+        setOAuthScope(existingOAuth.scope ?? "");
+      } else {
+        setShowStaticOAuth(false);
+        setOAuthClientId("");
+        setOAuthClientSecret("");
+        setOAuthCallbackHost("127.0.0.1");
+        setOAuthCallbackPort("19876");
+        setOAuthCallbackPath("/oauth/callback");
+        setOAuthScope("");
+      }
+    }
+    setShowAdd(true);
+  };
+
+  const inspectOneServer = async (serverName: string) => {
+    setInspections((cur) => ({ ...cur, [serverName]: { status: "loading" } }));
+    try {
+      const res = await inspectTools({ serverName });
+      if (res.ok) {
+        setInspections((cur) => ({
+          ...cur,
+          [serverName]: {
+            status: "ok",
+            toolCount: res.toolCount,
+            totalTokens: res.totalTokens,
+            tools: res.tools,
+          },
+        }));
+      } else {
+        setInspections((cur) => ({ ...cur, [serverName]: { status: "error", error: res.error } }));
+      }
+    } catch (err) {
+      setInspections((cur) => ({
+        ...cur,
+        [serverName]: { status: "error", error: err instanceof Error ? err.message : String(err) },
+      }));
+    }
+  };
+
+  const inspectAllServers = async () => {
+    setInspectingAll(true);
+    try {
+      const targets = [
+        ...(values.autoInstructions && values.instructionMode === "mcp" ? ["genui"] : []),
+        ...entries.filter(([n]) => !disabledSet.has(n)).map(([n]) => n),
+      ];
+      await Promise.all(targets.map((targetName) => inspectOneServer(targetName)));
+    } finally {
+      setInspectingAll(false);
+    }
+  };
+
+  const saveServer = () => {
     const cleanName = name.trim();
     if (!cleanName) {
       toast.error("Server name is required");
@@ -204,6 +350,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     }
 
     let config: McpServerConfig;
+    let oauthOverride: CustomMcpOAuthConfig | null | undefined;
     if (type === "stdio") {
       const cleanCmd = command.trim();
       if (!cleanCmd) {
@@ -214,12 +361,15 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
         .trim()
         .split(/\s+/)
         .filter(Boolean);
+      const prevStdio = editingName && servers[editingName]?.type === "stdio" ? servers[editingName] : undefined;
       config = {
         type: "stdio",
         command: cleanCmd,
         ...(args.length > 0 ? { args } : {}),
-        alwaysLoad: false,
+        ...(prevStdio?.type === "stdio" && prevStdio.env ? { env: prevStdio.env } : {}),
+        alwaysLoad: prevStdio?.alwaysLoad ?? false,
       };
+      oauthOverride = null;
     } else {
       const cleanUrl = url.trim();
       if (!cleanUrl) {
@@ -227,28 +377,95 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
         return;
       }
       const cleanAuth = authHeader.trim();
+      const prevRemote = editingName && servers[editingName]?.type !== "stdio" ? servers[editingName] : undefined;
+      const mergedHeaders: Record<string, string> = {};
+      if (prevRemote?.headers) {
+        for (const [k, v] of Object.entries(prevRemote.headers)) {
+          if (k.toLowerCase() !== "authorization") mergedHeaders[k] = v;
+        }
+      }
+      if (cleanAuth) mergedHeaders.Authorization = cleanAuth;
+
       config = {
         type,
         url: cleanUrl,
-        ...(cleanAuth ? { headers: { Authorization: cleanAuth } } : {}),
-        alwaysLoad: false,
+        ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+        alwaysLoad: prevRemote?.alwaysLoad ?? false,
       };
+
+      const cleanClientId = oauthClientId.trim();
+      const cleanClientSecret = oauthClientSecret.trim();
+      const cleanScope = oauthScope.trim();
+      const cleanPath = oauthCallbackPath.trim();
+      const parsedPort = Number.parseInt(oauthCallbackPort.trim(), 10);
+      const hasStaticOAuthValues = Boolean(cleanClientId || cleanClientSecret || cleanScope);
+      if (showStaticOAuth && hasStaticOAuthValues) {
+        if (oauthCallbackPort.trim() && (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535)) {
+          toast.error("Callback port must be an integer between 1 and 65535");
+          return;
+        }
+        oauthOverride = {
+          ...(cleanClientId ? { clientId: cleanClientId } : {}),
+          ...(cleanClientSecret ? { clientSecret: cleanClientSecret } : {}),
+          callbackHost: oauthCallbackHost,
+          ...(Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? { callbackPort: parsedPort } : {}),
+          ...(cleanPath ? { callbackPath: cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}` } : {}),
+          ...(cleanScope ? { scope: cleanScope } : {}),
+        };
+      } else {
+        oauthOverride = null;
+      }
     }
 
-    const next = { ...servers, [cleanName]: config };
-    const nextJson = serializeCustomMcpServers(next, savedJson);
-    const nextDisabled = values.disabledMcpServers.filter((item) => item !== cleanName);
+    const next = { ...servers };
+    if (editingName && editingName !== cleanName) {
+      delete next[editingName];
+    }
+    next[cleanName] = config;
+    const nextJson = serializeCustomMcpServers(
+      next,
+      savedJson,
+      oauthOverride !== undefined ? { [cleanName]: oauthOverride } : undefined,
+    );
+    const nextDisabled = values.disabledMcpServers
+      .filter((item) => item !== editingName && item !== cleanName)
+      .concat(editingName && disabledSet.has(editingName) ? [cleanName] : []);
+
+    const wasEditing = Boolean(editingName);
     setJsonDraft(null);
-    setName("");
-    setUrl("");
-    setAuthHeader("");
-    setCommand("");
-    setArgsText("");
+    resetForm();
     setShowAdd(false);
     void save({ ...values, customMcpServersJson: nextJson, disabledMcpServers: nextDisabled }, revision).then(() => {
-      toast.show(`Added MCP server "${cleanName}"`, { variant: "success" });
+      toast.show(wasEditing ? `Updated MCP server "${cleanName}"` : `Added MCP server "${cleanName}"`, {
+        variant: "success",
+      });
     });
   };
+
+  const inspectedTotalTokens = useMemo(() => {
+    let total = 0;
+    let count = 0;
+    if (values.autoInstructions && values.instructionMode === "mcp") {
+      const g = inspections.genui;
+      if (g?.status === "ok") {
+        total += g.totalTokens;
+        count += 1;
+      }
+    }
+    for (const [serverName] of entries) {
+      if (disabledSet.has(serverName)) continue;
+      const ins = inspections[serverName];
+      if (ins?.status === "ok") {
+        total += ins.totalTokens;
+        count += 1;
+      }
+    }
+    return count > 0 ? { total, count } : null;
+  }, [entries, disabledSet, inspections, values.autoInstructions, values.instructionMode]);
+
+  const computedRedirectUri = `http://${oauthCallbackHost}:${oauthCallbackPort.trim() || "19876"}${
+    oauthCallbackPath.trim().startsWith("/") ? oauthCallbackPath.trim() : `/${oauthCallbackPath.trim() || "oauth/callback"}`
+  }`;
 
   const inputStyle = {
     borderRadius: 8,
@@ -263,33 +480,71 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
 
   return (
     <ScrollView contentContainerStyle={{ padding: 14, gap: 14 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-        <View style={{ flex: 1, gap: 2 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
-            Paseo MCP Servers
-          </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <View style={{ flex: 1, gap: 2, minWidth: 200 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              Paseo MCP Servers
+            </Text>
+            {inspectedTotalTokens ? (
+              <Text
+                style={{
+                  color: tokenToneColor(inspectedTotalTokens.total, theme),
+                  fontSize: 11.5,
+                  fontFamily: "monospace",
+                  fontWeight: "600",
+                }}
+              >
+                {formatTokens(inspectedTotalTokens.total)} ({inspectedTotalTokens.count} active)
+              </Text>
+            ) : null}
+          </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
             Injected automatically into new sessions across Pi (lazy via pi-mcp-adapter), OpenCode, Claude Code, and Codex.
           </Text>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => setShowAdd((open) => !open)}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 12,
-            paddingVertical: 7,
-            borderRadius: 8,
-            backgroundColor: theme.colors.accent,
-          }}
-        >
-          <Icon name={showAdd ? "X" : "Plus"} size={13} color={theme.colors.accentForeground} />
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
-            {showAdd ? "Cancel" : "Add server"}
-          </Text>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={inspectingAll}
+            onPress={() => void inspectAllServers()}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: theme.colors.border,
+              opacity: inspectingAll ? 0.5 : 1,
+            }}
+          >
+            <Icon name="Gauge" size={13} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              {inspectingAll ? "Inspecting…" : "Inspect tokens"}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={openAddForm}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 12,
+              paddingVertical: 7,
+              borderRadius: 8,
+              backgroundColor: theme.colors.accent,
+            }}
+          >
+            <Icon name={showAdd ? "X" : "Plus"} size={13} color={theme.colors.accentForeground} />
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+              {showAdd ? "Cancel" : "Add server"}
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       {showAdd ? (
@@ -304,7 +559,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            New MCP server
+            {editingName ? `Edit MCP server "${editingName}"` : "New MCP server"}
           </Text>
           <View style={{ flexDirection: "row", gap: 6 }}>
             {(["http", "stdio", "sse"] as const).map((t) => {
@@ -376,11 +631,138 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
                 Leave empty for OAuth (Notion, GitHub, Linear…) — click Sign in after saving.
               </Text>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowStaticOAuth((open) => !open)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 2 }}
+              >
+                <Icon
+                  name={showStaticOAuth ? "ChevronDown" : "ChevronRight"}
+                  size={13}
+                  color={theme.colors.accent}
+                />
+                <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                  Static OAuth client (optional — for Snowflake, Entra ID, etc.)
+                </Text>
+              </Pressable>
+
+              {showStaticOAuth ? (
+                <View
+                  style={{
+                    borderRadius: 8,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    padding: 10,
+                    gap: 8,
+                  }}
+                >
+                  <TextInput
+                    value={oauthClientId}
+                    onChangeText={setOAuthClientId}
+                    placeholder="OAuth Client ID (supports ${ENV_VAR})"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={inputStyle}
+                  />
+                  <TextInput
+                    value={oauthClientSecret}
+                    onChangeText={setOAuthClientSecret}
+                    placeholder="OAuth Client Secret (optional, supports ${ENV_VAR})"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={inputStyle}
+                  />
+                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>Callback host:</Text>
+                    {(["127.0.0.1", "localhost"] as const).map((host) => {
+                      const active = oauthCallbackHost === host;
+                      return (
+                        <Pressable
+                          key={host}
+                          onPress={() => setOAuthCallbackHost(host)}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 6,
+                            backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                              fontSize: 11.5,
+                              fontFamily: "monospace",
+                            }}
+                          >
+                            {host}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <TextInput
+                      value={oauthCallbackPort}
+                      onChangeText={setOAuthCallbackPort}
+                      placeholder="Port (19876)"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[inputStyle, { flex: 1 }]}
+                    />
+                    <TextInput
+                      value={oauthCallbackPath}
+                      onChangeText={setOAuthCallbackPath}
+                      placeholder="/oauth/callback"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[inputStyle, { flex: 2 }]}
+                    />
+                  </View>
+                  <TextInput
+                    value={oauthScope}
+                    onChangeText={setOAuthScope}
+                    placeholder="Optional OAuth scope (space-separated)"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={inputStyle}
+                  />
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                      backgroundColor: theme.colors.surface2,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace", flex: 1 }}
+                    >
+                      Redirect URI: {computedRedirectUri}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        void copyText(computedRedirectUri).then(
+                          () => toast.show("Copied Redirect URI", { variant: "success" }),
+                          () => toast.error("Could not copy"),
+                        );
+                      }}
+                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                    >
+                      <Icon name="Copy" size={11} color={theme.colors.accent} />
+                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>Copy</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
             </>
           )}
           <Pressable
             accessibilityRole="button"
-            onPress={addServer}
+            onPress={saveServer}
             style={{
               alignSelf: "flex-start",
               paddingHorizontal: 14,
@@ -390,7 +772,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
             }}
           >
             <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
-              Save server
+              {editingName ? "Update server" : "Save server"}
             </Text>
           </Pressable>
         </View>
@@ -404,32 +786,84 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface2,
           padding: 12,
-          gap: 4,
+          gap: 6,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap", flex: 1 }}>
             <Icon name="Sparkles" size={14} color={theme.colors.accent} />
             <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
               genui (built-in)
             </Text>
+            {inspections.genui?.status === "ok" ? (
+              <Pressable
+                onPress={() => setExpandedTools((cur) => ({ ...cur, genui: !cur.genui }))}
+                style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
+              >
+                <Text
+                  style={{
+                    color: tokenToneColor(inspections.genui.totalTokens, theme),
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                    fontWeight: "600",
+                  }}
+                >
+                  · {inspections.genui.toolCount} tools · {formatTokens(inspections.genui.totalTokens)}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-          <Text
-            style={{
-              color:
-                values.autoInstructions && values.instructionMode === "mcp"
-                  ? theme.colors.statusSuccess
-                  : theme.colors.foregroundMuted,
-              fontSize: 11.5,
-              fontWeight: "600",
-            }}
-          >
-            {values.autoInstructions && values.instructionMode === "mcp" ? "Active · stdio" : "Disabled"}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={inspections.genui?.status === "loading"}
+              onPress={() => void inspectOneServer("genui")}
+              hitSlop={4}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.border,
+                opacity: inspections.genui?.status === "loading" ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                {inspections.genui?.status === "loading" ? "…" : "Inspect"}
+              </Text>
+            </Pressable>
+            <Text
+              style={{
+                color:
+                  values.autoInstructions && values.instructionMode === "mcp"
+                    ? theme.colors.statusSuccess
+                    : theme.colors.foregroundMuted,
+                fontSize: 11.5,
+                fontWeight: "600",
+              }}
+            >
+              {values.autoInstructions && values.instructionMode === "mcp" ? "Active · stdio" : "Disabled"}
+            </Text>
+          </View>
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           genui_guide · genui_list_components · genui_examples · genui_check_ui · web_search · web_fetch · skills_search · skills_read
         </Text>
+        {inspections.genui?.status === "ok" && expandedTools.genui ? (
+          <View style={{ gap: 3, paddingTop: 4, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.border }}>
+            {inspections.genui.tools.map((tool) => (
+              <View key={tool.name} style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+                <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: "monospace", flex: 1 }}>
+                  {tool.name}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
+                  {formatTokens(tool.tokens)}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {/* Custom servers */}
@@ -454,6 +888,9 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
             const oauthState = oauth?.status ?? "none";
             const isStarting = isRemote && startingUrl === server.url;
             const pendingUrl = isRemote ? pendingLinks[server.url] : undefined;
+            const hasStaticOAuth = isRemote && Boolean(savedOAuthConfigs[serverName]?.clientId);
+            const inspection = inspections[serverName];
+            const toolsOpen = Boolean(expandedTools[serverName]);
 
             return (
               <View
@@ -507,6 +944,27 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
                           · Header auth
                         </Text>
                       ) : null}
+                      {hasStaticOAuth ? (
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                          · Static OAuth
+                        </Text>
+                      ) : null}
+                      {inspection?.status === "ok" ? (
+                        <Pressable
+                          onPress={() => setExpandedTools((cur) => ({ ...cur, [serverName]: !cur[serverName] }))}
+                        >
+                          <Text
+                            style={{
+                              color: tokenToneColor(inspection.totalTokens, theme),
+                              fontSize: 11,
+                              fontFamily: "monospace",
+                              fontWeight: "600",
+                            }}
+                          >
+                            · {inspection.toolCount} tools · {formatTokens(inspection.totalTokens)}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
                     <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: "monospace" }}>
                       {target}
@@ -559,6 +1017,32 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
                       )
                     ) : null}
                     <Pressable
+                      accessibilityRole="button"
+                      disabled={inspection?.status === "loading"}
+                      onPress={() => void inspectOneServer(serverName)}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        backgroundColor: theme.colors.surface1,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: theme.colors.border,
+                        opacity: inspection?.status === "loading" ? 0.5 : 1,
+                      }}
+                    >
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                        {inspection?.status === "loading" ? "…" : "Inspect"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Edit ${serverName}`}
+                      onPress={() => openEditForm(serverName)}
+                      hitSlop={6}
+                    >
+                      <Icon name="Pencil" size={14} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                    <Pressable
                       accessibilityRole="switch"
                       onPress={() => toggleServer(serverName, !enabled)}
                       style={{
@@ -607,6 +1091,43 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
                   <Text style={{ color: theme.colors.statusDanger, fontSize: 11.5 }}>
                     OAuth error: {oauth.lastError}
                   </Text>
+                ) : null}
+
+                {inspection?.status === "error" ? (
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: 11.5 }}>
+                    Inspect error: {inspection.error}
+                  </Text>
+                ) : null}
+
+                {inspection?.status === "ok" && toolsOpen ? (
+                  <View
+                    style={{
+                      gap: 3,
+                      paddingTop: 4,
+                      borderTopWidth: StyleSheet.hairlineWidth,
+                      borderTopColor: theme.colors.border,
+                    }}
+                  >
+                    {inspection.tools.length === 0 ? (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        No tools reported by this server.
+                      </Text>
+                    ) : (
+                      inspection.tools.map((tool) => (
+                        <View key={tool.name} style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+                          <Text
+                            numberOfLines={1}
+                            style={{ color: theme.colors.foreground, fontSize: 11, fontFamily: "monospace", flex: 1 }}
+                          >
+                            {tool.name}
+                          </Text>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
+                            {formatTokens(tool.tokens)}
+                          </Text>
+                        </View>
+                      ))
+                    )}
+                  </View>
                 ) : null}
               </View>
             );

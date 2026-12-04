@@ -13,7 +13,8 @@ import {
   type LoadedData,
   type Program,
 } from "../shared/core";
-import type { Action, Diagnostic, Value } from "../shared/core/types";
+import type { Action, Diagnostic, UiNode, Value } from "../shared/core/types";
+import { exportNodesToMarkdown, extractCsvFromNodes } from "../shared/logic/export-block";
 import type { GenUiBlockData, GenUiTextData } from "../shared/rpc";
 import { containsLatexMath } from "../shared/segment";
 import { useAudioLoader, useImageLoader, useLoadedData, useTextLoader, type FileScope } from "./loaders";
@@ -195,6 +196,7 @@ export function LiveUi({
         </View>
         <SourceFooter
           source={source}
+          roots={roots}
           diagnostics={allDiagnostics}
           fileCount={files.length}
           theme={theme}
@@ -247,12 +249,14 @@ function formatDiagnosticsReport(source: string, diagnostics: readonly Diagnosti
 
 function SourceFooter({
   source,
+  roots,
   diagnostics,
   fileCount,
   theme,
   label,
 }: {
   source: string;
+  roots?: readonly UiNode[];
   diagnostics: readonly Diagnostic[];
   fileCount: number;
   theme: PluginTheme;
@@ -260,10 +264,27 @@ function SourceFooter({
 }) {
   const [open, setOpen] = useState(false);
   const toast = useToast();
+  const csv = useMemo(() => (roots && roots.length > 0 ? extractCsvFromNodes(roots) : null), [roots]);
 
   const copyDebugReport = () => {
     void copyText(formatDiagnosticsReport(source, diagnostics)).then(
       () => toast.show("Copied diagnostics + source", { variant: "success" }),
+      () => toast.error("Could not copy"),
+    );
+  };
+
+  const copyMarkdown = () => {
+    const md = (roots && roots.length > 0 ? exportNodesToMarkdown(roots) : "") || source;
+    void copyText(md).then(
+      () => toast.show("Copied Markdown", { variant: "success" }),
+      () => toast.error("Could not copy"),
+    );
+  };
+
+  const copyCsv = () => {
+    if (!csv) return;
+    void copyText(csv).then(
+      () => toast.show("Copied CSV", { variant: "success" }),
       () => toast.error("Could not copy"),
     );
   };
@@ -306,6 +327,30 @@ function SourceFooter({
                 <Text style={{ color: issuesColor, fontSize: 11 }}>Copy</Text>
               </Pressable>
             </>
+          ) : null}
+          {roots && roots.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Copy block as Markdown"
+              onPress={copyMarkdown}
+              hitSlop={4}
+              style={{ flexDirection: "row", alignItems: "center", gap: 3, opacity: 0.75 }}
+            >
+              <Icon name="FileText" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>MD</Text>
+            </Pressable>
+          ) : null}
+          {csv !== null ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Copy table or chart data as CSV"
+              onPress={copyCsv}
+              hitSlop={4}
+              style={{ flexDirection: "row", alignItems: "center", gap: 3, opacity: 0.75 }}
+            >
+              <Icon name="Table" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>CSV</Text>
+            </Pressable>
           ) : null}
           <Pressable
             onPress={() => setOpen((o) => !o)}

@@ -11,6 +11,12 @@ const execFileAsync = promisify(execFile);
 export const PLUGIN_REPO_SLUG = "eliottcrancee/paseo-plugin-gen-ui-plus";
 export const PLUGIN_REPO_URL = `https://github.com/${PLUGIN_REPO_SLUG}`;
 
+export interface PluginUpdateCommit {
+  sha: string;
+  message: string;
+  date: string | null;
+}
+
 export interface PluginUpdateInfo {
   currentVersion: string;
   latestVersion: string | null;
@@ -21,6 +27,8 @@ export interface PluginUpdateInfo {
   hasUpdate: boolean;
   repoUrl: string;
   checkedAt: number;
+  commitsBehind?: number;
+  changelog?: PluginUpdateCommit[];
   error?: string;
 }
 
@@ -235,6 +243,49 @@ export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo
       shaDiffers && versionCmp >= 0 && !(await isAncestorOfHead(root, latestSha!));
     const hasUpdate = versionBehind || shaBehind;
 
+    let changelog: PluginUpdateCommit[] | undefined;
+    let commitsBehind: number | undefined;
+    if (hasUpdate) {
+      if (currentSha && latestSha) {
+        const cmp = await fetchJson<{
+          ahead_by?: number;
+          commits?: Array<{
+            sha?: string;
+            commit?: { message?: string; committer?: { date?: string } };
+          }>;
+        }>(`https://api.github.com/repos/${PLUGIN_REPO_SLUG}/compare/${currentSha}...${latestSha}`);
+        if (Array.isArray(cmp?.commits) && cmp.commits.length > 0) {
+          commitsBehind = typeof cmp.ahead_by === "number" ? cmp.ahead_by : cmp.commits.length;
+          changelog = cmp.commits
+            .slice(-10)
+            .reverse()
+            .map((c) => ({
+              sha: typeof c.sha === "string" ? c.sha.slice(0, 7) : "",
+              message: typeof c.commit?.message === "string" ? c.commit.message.split("\n")[0]!.trim() : "",
+              date: typeof c.commit?.committer?.date === "string" ? c.commit.committer.date : null,
+            }))
+            .filter((c) => c.sha && c.message);
+        }
+      }
+      if (!changelog || changelog.length === 0) {
+        const recent = await fetchJson<
+          Array<{
+            sha?: string;
+            commit?: { message?: string; committer?: { date?: string } };
+          }>
+        >(`https://api.github.com/repos/${PLUGIN_REPO_SLUG}/commits?sha=main&per_page=8`);
+        if (Array.isArray(recent) && recent.length > 0) {
+          changelog = recent
+            .map((c) => ({
+              sha: typeof c.sha === "string" ? c.sha.slice(0, 7) : "",
+              message: typeof c.commit?.message === "string" ? c.commit.message.split("\n")[0]!.trim() : "",
+              date: typeof c.commit?.committer?.date === "string" ? c.commit.committer.date : null,
+            }))
+            .filter((c) => c.sha && c.message);
+        }
+      }
+    }
+
     const info: PluginUpdateInfo = {
       currentVersion,
       latestVersion,
@@ -245,6 +296,8 @@ export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo
       hasUpdate,
       repoUrl: PLUGIN_REPO_URL,
       checkedAt: now,
+      ...(commitsBehind !== undefined ? { commitsBehind } : {}),
+      ...(changelog && changelog.length > 0 ? { changelog } : {}),
     };
     cachedInfo = info;
     return info;

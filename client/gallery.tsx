@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
+  openExternalUrl,
   useRpc,
   type PluginScreenProps,
   type PluginSidebarItemProps,
@@ -8,7 +9,7 @@ import {
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { COMPONENTS, componentSignature, type ComponentGroup, type ComponentName } from "../shared/core/catalog";
 import { componentsIn, GALLERY_GROUPS, searchComponents } from "../shared/logic/gallery-search";
 import { galleryGetRpc, galleryListRpc, pluginUpdateCheckRpc, type PluginUpdateInfoDto } from "../shared/rpc";
@@ -107,6 +108,7 @@ function GalleryBody({
   const [files, setFiles] = useState<string[]>([]);
   const [updateInfo, setUpdateInfo] = useState<PluginUpdateInfoDto | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [showChangelog, setShowChangelog] = useState(false);
   const [activeGroup, setActiveGroup] = useState<ComponentGroup>("Layout");
   const [selectedComponent, setSelectedComponent] = useState<ComponentName | null>(
     initialComponent && isComponent(initialComponent) ? initialComponent : null,
@@ -214,13 +216,7 @@ function GalleryBody({
             {updateInfo?.hasUpdate ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => {
-                  toast.show(
-                    `Update available${updateInfo.latestCommitMessage ? `: ${updateInfo.latestCommitMessage}` : ""} — update Gen-UI Plus in Paseo Settings → Plugins.`,
-                    { variant: "info" },
-                  );
-                  void Linking.openURL(updateInfo.repoUrl);
-                }}
+                onPress={() => setShowChangelog((open) => !open)}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
@@ -237,7 +233,13 @@ function GalleryBody({
                   {updateInfo.latestVersion && updateInfo.latestVersion !== updateInfo.currentVersion
                     ? `v${updateInfo.latestVersion}`
                     : updateInfo.latestSha ?? ""}
+                  {updateInfo.commitsBehind ? ` (+${updateInfo.commitsBehind})` : ""}
                 </Text>
+                <Icon
+                  name={showChangelog ? "ChevronUp" : "ChevronDown"}
+                  size={11}
+                  color={theme.colors.accentForeground}
+                />
               </Pressable>
             ) : (
               <Pressable
@@ -257,6 +259,56 @@ function GalleryBody({
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
             {Object.keys(COMPONENTS).length} components · {files.length} examples · MCP Servers · Skills
           </Text>
+          {updateInfo?.hasUpdate && showChangelog ? (
+            <View
+              style={{
+                marginTop: 6,
+                borderRadius: 10,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.accent,
+                backgroundColor: theme.colors.surface2,
+                padding: 10,
+                gap: 6,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  What's new{updateInfo.commitsBehind ? ` (${updateInfo.commitsBehind} commit${updateInfo.commitsBehind === 1 ? "" : "s"})` : ""}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void openExternalUrl(updateInfo.repoUrl).catch(() => undefined)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "600" }}>
+                    Open GitHub
+                  </Text>
+                  <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                </Pressable>
+              </View>
+              {updateInfo.changelog && updateInfo.changelog.length > 0 ? (
+                <View style={{ gap: 4 }}>
+                  {updateInfo.changelog.map((commit) => (
+                    <View key={commit.sha} style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                      <Text style={{ color: theme.colors.accent, fontSize: 11, fontFamily: "monospace" }}>
+                        {commit.sha}
+                      </Text>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11.5, flex: 1 }}>
+                        {commit.message}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : updateInfo.latestCommitMessage ? (
+                <Text style={{ color: theme.colors.foreground, fontSize: 11.5 }}>
+                  {updateInfo.latestCommitMessage}
+                </Text>
+              ) : null}
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                Update Gen-UI Plus from Paseo Settings → Plugins.
+              </Text>
+            </View>
+          ) : null}
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           {(
