@@ -442,26 +442,24 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     });
   };
 
-  const inspectedTotalTokens = useMemo(() => {
-    let total = 0;
-    let count = 0;
-    if (values.autoInstructions && values.instructionMode === "mcp") {
-      const g = inspections.genui;
-      if (g?.status === "ok") {
-        total += g.totalTokens;
-        count += 1;
-      }
+  let inspectedTotal = 0;
+  let inspectedCount = 0;
+  if (values.autoInstructions && values.instructionMode === "mcp") {
+    const g = inspections.genui;
+    if (g?.status === "ok") {
+      inspectedTotal += g.totalTokens;
+      inspectedCount += 1;
     }
-    for (const [serverName] of entries) {
-      if (disabledSet.has(serverName)) continue;
-      const ins = inspections[serverName];
-      if (ins?.status === "ok") {
-        total += ins.totalTokens;
-        count += 1;
-      }
+  }
+  for (const [serverName] of entries) {
+    if (disabledSet.has(serverName)) continue;
+    const ins = inspections[serverName];
+    if (ins?.status === "ok") {
+      inspectedTotal += ins.totalTokens;
+      inspectedCount += 1;
     }
-    return count > 0 ? { total, count } : null;
-  }, [entries, disabledSet, inspections, values.autoInstructions, values.instructionMode]);
+  }
+  const inspectedTotalTokens = inspectedCount > 0 ? { total: inspectedTotal, count: inspectedCount } : null;
 
   const computedRedirectUri = `http://${oauthCallbackHost}:${oauthCallbackPort.trim() || "19876"}${
     oauthCallbackPath.trim().startsWith("/") ? oauthCallbackPath.trim() : `/${oauthCallbackPath.trim() || "oauth/callback"}`
