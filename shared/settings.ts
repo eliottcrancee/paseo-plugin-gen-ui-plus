@@ -30,6 +30,7 @@ export type ParsedMcpServersResult =
 export interface CustomMcpOAuthConfig {
   readonly clientId?: string;
   readonly clientSecret?: string;
+  readonly callbackHost?: "127.0.0.1" | "localhost";
   readonly callbackPort?: number;
   readonly callbackPath?: string;
   readonly scope?: string;
@@ -207,6 +208,10 @@ export function resolveCustomMcpOAuthConfigs(
     const clientSecret = typeof oauth.clientSecret === "string" && oauth.clientSecret.trim()
       ? expandString(oauth.clientSecret.trim(), env)
       : undefined;
+    const callbackHost =
+      oauth.callbackHost === "localhost" || oauth.callbackHost === "127.0.0.1"
+        ? oauth.callbackHost
+        : undefined;
     const callbackPort =
       typeof oauth.callbackPort === "number" && Number.isInteger(oauth.callbackPort) && oauth.callbackPort > 0 && oauth.callbackPort <= 65535
         ? oauth.callbackPort
@@ -221,10 +226,11 @@ export function resolveCustomMcpOAuthConfigs(
       ? expandString(oauth.scope.trim(), env)
       : undefined;
 
-    if (clientId || clientSecret || callbackPort || callbackPath || scope) {
+    if (clientId || clientSecret || callbackHost || callbackPort || callbackPath || scope) {
       out[name] = {
         ...(clientId ? { clientId } : {}),
         ...(clientSecret ? { clientSecret } : {}),
+        ...(callbackHost ? { callbackHost } : {}),
         ...(callbackPort ? { callbackPort } : {}),
         ...(callbackPath ? { callbackPath } : {}),
         ...(scope ? { scope } : {}),
@@ -232,4 +238,42 @@ export function resolveCustomMcpOAuthConfigs(
     }
   }
   return out;
+}
+
+/**
+ * Serializes `servers` back into `{ mcpServers: ... }` JSON while preserving
+ * any per-server `oauth` blocks present in `existingRawJson`.
+ */
+export function serializeCustomMcpServers(
+  servers: Readonly<Record<string, McpServerConfig>>,
+  existingRawJson = "",
+): string {
+  const entries = Object.entries(servers);
+  if (entries.length === 0) return "";
+
+  const existingOAuth = new Map<string, Record<string, unknown>>();
+  const trimmed = existingRawJson.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isRecord(parsed)) {
+        const root = isRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
+        for (const [rawName, entry] of Object.entries(root)) {
+          const name = rawName.trim();
+          if (name && isRecord(entry) && isRecord(entry.oauth)) {
+            existingOAuth.set(name, entry.oauth);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed existing JSON when re-serializing valid entries.
+    }
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [name, config] of entries) {
+    const preservedOAuth = existingOAuth.get(name);
+    out[name] = preservedOAuth ? { ...config, oauth: preservedOAuth } : config;
+  }
+  return JSON.stringify({ mcpServers: out }, null, 2);
 }

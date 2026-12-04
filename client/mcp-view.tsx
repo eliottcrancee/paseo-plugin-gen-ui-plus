@@ -1,27 +1,26 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc, useSettings } from "@getpaseo/plugin/client";
+import { openExternalUrl, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import type { McpServerConfig } from "@getpaseo/protocol/agent-types";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   mcpOAuthLogoutRpc,
   mcpOAuthStartRpc,
   mcpOAuthStatusRpc,
   type McpOAuthStatusEntry,
 } from "../shared/rpc";
-import { genuiSettings, parseCustomMcpServers } from "../shared/settings";
+import { genuiSettings, parseCustomMcpServers, serializeCustomMcpServers } from "../shared/settings";
 
 type ServerType = "http" | "stdio" | "sse";
 
-function serializeServers(servers: Record<string, McpServerConfig>): string {
-  if (Object.keys(servers).length === 0) return "";
-  return JSON.stringify({ mcpServers: servers }, null, 2);
-}
+const EMPTY_OAUTH_STATUSES: Record<string, McpOAuthStatusEntry> = {};
 
 export function McpServersView({ theme }: { theme: PluginTheme }) {
   const settings = useSettings(genuiSettings);
   const toast = useToast();
+  const queryClient = useQueryClient();
   const fetchOAuthStatus = useRpc(mcpOAuthStatusRpc);
   const startOAuth = useRpc(mcpOAuthStartRpc);
   const logoutOAuth = useRpc(mcpOAuthLogoutRpc);
@@ -40,10 +39,10 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
   const [jsonDraft, setJsonDraft] = useState<string | null>(null);
 
   // OAuth status & active sign-in state
-  const [oauthStatuses, setOAuthStatuses] = useState<Record<string, McpOAuthStatusEntry>>({});
   const [startingUrl, setStartingUrl] = useState<string | null>(null);
   const [pendingLinks, setPendingLinks] = useState<Record<string, string>>({});
   const prevStatusRef = useRef<Record<string, McpOAuthStatusEntry["status"]>>({});
+  const probedUrlsKeyRef = useRef<string>("");
 
   const savedJson = settings.status === "ready" ? settings.values.customMcpServersJson : "";
   const savedParsed = useMemo(() => parseCustomMcpServers(savedJson), [savedJson]);
@@ -61,53 +60,52 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     return urls;
   }, [savedParsed]);
 
-  const refreshOAuth = useCallback(
-    async (probePublic = false) => {
-      if (httpUrls.length === 0) {
-        setOAuthStatuses({});
-        return;
-      }
-      try {
-        const res = await fetchOAuthStatus({ urls: httpUrls, probePublic });
-        setOAuthStatuses(res.statuses);
-        for (const [u, entry] of Object.entries(res.statuses)) {
-          const prev = prevStatusRef.current[u];
-          if (prev === "pending" && entry.status === "connected") {
-            setPendingLinks((cur) => {
-              const next = { ...cur };
-              delete next[u];
-              return next;
-            });
-            toast.show("OAuth connected! Start a new session to use this MCP server.", { variant: "success" });
-          } else if (prev === "pending" && entry.status !== "pending") {
-            setPendingLinks((cur) => {
-              const next = { ...cur };
-              delete next[u];
-              return next;
-            });
-          }
-          prevStatusRef.current[u] = entry.status;
-        }
-      } catch {
-        // Ignore transient RPC errors.
-      }
+  const urlsKey = httpUrls.join("\0");
+  const oauthQueryKey = useMemo(() => ["genui", "mcp-oauth-status", urlsKey] as const, [urlsKey]);
+
+  const oauthQuery = useQuery({
+    queryKey: oauthQueryKey,
+    enabled: httpUrls.length > 0,
+    queryFn: async () => {
+      const shouldProbe = probedUrlsKeyRef.current !== urlsKey;
+      probedUrlsKeyRef.current = urlsKey;
+      const res = await fetchOAuthStatus({ urls: httpUrls, probePublic: shouldProbe });
+      return res.statuses;
     },
-    [fetchOAuthStatus, httpUrls, toast],
-  );
+    refetchInterval: (query) => {
+      const data = query.state.data ?? {};
+      const anyPending =
+        Object.values(data).some((s) => s.status === "pending") || Object.keys(pendingLinks).length > 0;
+      return anyPending ? 1500 : false;
+    },
+  });
+
+  const oauthStatuses = oauthQuery.data ?? EMPTY_OAUTH_STATUSES;
 
   useEffect(() => {
-    void refreshOAuth(true);
-  }, [refreshOAuth]);
+    for (const [u, entry] of Object.entries(oauthStatuses)) {
+      const prev = prevStatusRef.current[u];
+      if (prev === "pending" && entry.status === "connected") {
+        setPendingLinks((cur) => {
+          const next = { ...cur };
+          delete next[u];
+          return next;
+        });
+        toast.show("OAuth connected! Start a new session to use this MCP server.", { variant: "success" });
+      } else if (prev === "pending" && entry.status !== "pending") {
+        setPendingLinks((cur) => {
+          const next = { ...cur };
+          delete next[u];
+          return next;
+        });
+      }
+      prevStatusRef.current[u] = entry.status;
+    }
+  }, [oauthStatuses, toast]);
 
-  const hasPending = Object.values(oauthStatuses).some((s) => s.status === "pending") || Object.keys(pendingLinks).length > 0;
-
-  useEffect(() => {
-    if (!hasPending) return;
-    const timer = setInterval(() => {
-      void refreshOAuth(false);
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [hasPending, refreshOAuth]);
+  const invalidateOAuth = () => {
+    void queryClient.invalidateQueries({ queryKey: oauthQueryKey });
+  };
 
   const handleSignIn = async (serverName: string, serverUrl: string) => {
     setStartingUrl(serverUrl);
@@ -119,15 +117,16 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
       }
       if (res.noAuthRequired) {
         toast.show(`"${serverName}" is public — no sign-in required.`, { variant: "success" });
-        void refreshOAuth(false);
+        invalidateOAuth();
         return;
       }
       if (res.authUrl) {
         prevStatusRef.current[serverUrl] = "pending";
         setPendingLinks((cur) => ({ ...cur, [serverUrl]: res.authUrl! }));
         toast.show(`Opening browser to sign in to "${serverName}"…`, { variant: "info" });
+        void openExternalUrl(res.authUrl).catch(() => undefined);
       }
-      void refreshOAuth(false);
+      invalidateOAuth();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -144,7 +143,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
         return next;
       });
       toast.show(`Signed out of "${serverName}"`, { variant: "success" });
-      void refreshOAuth();
+      invalidateOAuth();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
@@ -182,7 +181,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     const existing = servers[serverName];
     const next = { ...servers };
     delete next[serverName];
-    const nextJson = serializeServers(next);
+    const nextJson = serializeCustomMcpServers(next, savedJson);
     const nextDisabled = values.disabledMcpServers.filter((item) => item !== serverName);
     setJsonDraft(null);
     if (existing && (existing.type === "http" || existing.type === "sse")) {
@@ -237,7 +236,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     }
 
     const next = { ...servers, [cleanName]: config };
-    const nextJson = serializeServers(next);
+    const nextJson = serializeCustomMcpServers(next, savedJson);
     const nextDisabled = values.disabledMcpServers.filter((item) => item !== cleanName);
     setJsonDraft(null);
     setName("");
@@ -596,7 +595,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, flex: 1 }}>
                       Complete authorization in your browser.
                     </Text>
-                    <Pressable onPress={() => void Linking.openURL(pendingUrl)}>
+                    <Pressable onPress={() => void openExternalUrl(pendingUrl).catch(() => undefined)}>
                       <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "600" }}>
                         Open link
                       </Text>

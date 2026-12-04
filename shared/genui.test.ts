@@ -1,7 +1,7 @@
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   collectLoads,
@@ -263,25 +263,29 @@ describe("paseo-plugin-genui core, instructions, and gallery", () => {
     }
   });
   it("loads files from extra folders only once they are added in settings", async () => {
-    const folder = path.join(os.homedir(), `.genui-extra-folder-test-${Date.now()}`);
+    const fakeHome = path.join(process.cwd(), `.genui-fake-home-${Date.now()}`);
+    const folder = path.join(fakeHome, "scratch-extra");
     await mkdir(folder, { recursive: true });
+    const homeSpy = vi.spyOn(os, "homedir").mockReturnValue(fakeHome);
     try {
       const file = path.join(folder, "notes.txt");
       await writeFile(file, "scratch-line\n", "utf8");
+      await writeFile(path.join(fakeHome, ".bashrc"), "secret\n", "utf8");
       const mockPaseo = {
         agents: { ref: () => ({ current: () => ({ cwd: "/nonexistent-workspace" }), refresh: async () => null }) },
       } as unknown as PaseoApi;
-      const tilde = `~/${path.basename(folder)}/notes.txt`;
+      const tilde = "~/scratch-extra/notes.txt";
 
       expect((await loadAgentFile(mockPaseo, "agent_extra_test", file, { raw: true })).ok).toBe(false);
 
-      setExtraLoadFolders([`~/${path.basename(folder)}`]);
+      setExtraLoadFolders(["~/scratch-extra"]);
       expect(await loadAgentFile(mockPaseo, "agent_extra_test", file, { raw: true })).toEqual({ ok: true, value: "scratch-line\n" });
       expect(await loadAgentFile(mockPaseo, "agent_extra_test", tilde, { raw: true })).toEqual({ ok: true, value: "scratch-line\n" });
-      expect((await loadAgentFile(mockPaseo, "agent_extra_test", path.join(os.homedir(), ".bashrc"), { raw: true })).ok).toBe(false);
+      expect((await loadAgentFile(mockPaseo, "agent_extra_test", path.join(fakeHome, ".bashrc"), { raw: true })).ok).toBe(false);
     } finally {
+      homeSpy.mockRestore();
       setExtraLoadFolders([]);
-      await rm(folder, { recursive: true, force: true });
+      await rm(fakeHome, { recursive: true, force: true });
     }
   });
 });

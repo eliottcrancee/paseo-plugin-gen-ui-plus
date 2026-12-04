@@ -8,10 +8,11 @@ import type { IncomingHttpHeaders } from "node:http";
 import { Agent, request } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
+import { PLUGIN_VERSION } from "../../shared/version";
 import { isPublicAddress } from "./address";
 
 /** Names this plugin to every service, as their usage policies require. */
-export const USER_AGENT = "paseo-plugin-gen-ui-plus/0.4 (Gen-UI Plus plugin for Paseo)";
+export const USER_AGENT = `paseo-plugin-gen-ui-plus/${PLUGIN_VERSION} (Gen-UI Plus plugin for Paseo)`;
 
 const MAX_REDIRECTS = 5;
 /** A connection that goes quiet this long is dropped, whatever the overall deadline. */

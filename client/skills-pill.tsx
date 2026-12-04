@@ -6,7 +6,8 @@ import type {
 } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import React, { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import React, { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
 import { skillsListRpc } from "../shared/rpc";
 import { SkillsView } from "./skills-view";
@@ -16,22 +17,14 @@ const PILL_TITLE = "Skills";
 function createPillIcon(agentId: string, pillRef: { current?: PluginButtonRegistration }) {
   return function SkillsPillIcon({ size, color }: PluginButtonIconProps) {
     const listSkills = useRpc(skillsListRpc);
-    const [count, setCount] = useState<number | null>(null);
+    const { data: count } = useQuery({
+      queryKey: ["genui", "skills-count", agentId],
+      queryFn: async () => (await listSkills({ agentId })).skills.length,
+      staleTime: 30_000,
+    });
 
     useEffect(() => {
-      let live = true;
-      void listSkills({ agentId })
-        .then((res) => {
-          if (live) setCount(res.skills.length);
-        })
-        .catch(() => {});
-      return () => {
-        live = false;
-      };
-    }, [listSkills]);
-
-    useEffect(() => {
-      const label = count !== null ? `${PILL_TITLE} ${count}` : PILL_TITLE;
+      const label = typeof count === "number" ? `${PILL_TITLE} ${count}` : PILL_TITLE;
       pillRef.current?.update({ label });
     }, [count]);
 

@@ -206,8 +206,7 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const teardownSkillsPills = contributeSkillsPills(client, () => {
-    const open = (client as unknown as { openScreen?: (opts: { screenId: string; params?: Record<string, string> }) => void }).openScreen;
-    open?.({ screenId: "gallery", params: { tab: "skills" } });
+    client.openScreen({ screenId: "gallery", params: { tab: "skills" } });
   });
 
   return () => {

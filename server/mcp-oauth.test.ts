@@ -10,6 +10,7 @@ import {
   getValidMcpOAuthToken,
   normalizeServerUrl,
   parseWwwAuthenticate,
+  validateOAuthEndpointUrl,
   type StoredOAuthRecord,
 } from "./mcp-oauth";
 
@@ -101,5 +102,20 @@ describe("mcp-oauth helpers", () => {
     expect(clearMcpOAuthToken(urlValid, storePath)).toBe(true);
     expect(await getValidMcpOAuthToken(urlValid, storePath)).toBeNull();
     expect(clearMcpOAuthToken(urlValid, storePath)).toBe(false);
+  });
+
+  it("validates OAuth endpoint URLs against SSRF and unsafe protocols", () => {
+    expect(validateOAuthEndpointUrl("https://auth.example.com/authorize").href).toBe(
+      "https://auth.example.com/authorize",
+    );
+    expect(validateOAuthEndpointUrl("http://127.0.0.1:8080/token", true).href).toBe(
+      "http://127.0.0.1:8080/token",
+    );
+    expect(() => validateOAuthEndpointUrl("http://127.0.0.1:8080/token", false)).toThrow();
+    expect(() => validateOAuthEndpointUrl("http://auth.example.com/token", true)).toThrow();
+    expect(() => validateOAuthEndpointUrl("https://169.254.169.254/latest/meta-data")).toThrow();
+    expect(() => validateOAuthEndpointUrl("https://10.0.0.1/token")).toThrow();
+    expect(() => validateOAuthEndpointUrl("https://user:pass@auth.example.com/token")).toThrow();
+    expect(() => validateOAuthEndpointUrl("file:///etc/passwd")).toThrow();
   });
 });

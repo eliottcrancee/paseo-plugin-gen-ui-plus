@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { PLUGIN_ID } from "../shared/version";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +25,7 @@ export interface PluginUpdateInfo {
 }
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const ERROR_CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 6_000;
 
 let cachedInfo: PluginUpdateInfo | null = null;
@@ -48,18 +50,20 @@ function pluginRootDir(): string {
     // Fallback below
   }
 
-  // Fallback: locate the newest installed revision checkout under ~/.paseo/plugins/genui/*/checkout.
-  try {
-    const base = join(homedir(), ".paseo", "plugins", "genui");
-    if (existsSync(base)) {
-      const candidates = readdirSync(base)
-        .map((entry) => join(base, entry, "checkout"))
-        .filter((dir) => existsSync(dir) && isPluginRoot(dir))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-      if (candidates[0]) return candidates[0];
+  // Fallback: locate the newest installed revision checkout under ~/.paseo/plugins/<id>/*/checkout.
+  for (const pluginDirName of [PLUGIN_ID, "genui"]) {
+    try {
+      const base = join(homedir(), ".paseo", "plugins", pluginDirName);
+      if (existsSync(base)) {
+        const candidates = readdirSync(base)
+          .map((entry) => join(base, entry, "checkout"))
+          .filter((dir) => existsSync(dir) && isPluginRoot(dir))
+          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+        if (candidates[0]) return candidates[0];
+      }
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
   }
 
   return join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -157,9 +161,20 @@ async function fetchJson<T>(url: string): Promise<T | null> {
   }
 }
 
+async function isAncestorOfHead(root: string, sha: string): Promise<boolean> {
+  if (!existsSync(join(root, ".git"))) return false;
+  try {
+    await execFileAsync("git", ["-C", root, "merge-base", "--is-ancestor", sha, "HEAD"], { timeout: 3_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo> {
   const now = Date.now();
-  if (!force && cachedInfo && now - cachedInfo.checkedAt < CACHE_TTL_MS) {
+  const ttl = cachedInfo?.error ? ERROR_CACHE_TTL_MS : CACHE_TTL_MS;
+  if (!force && cachedInfo && now - cachedInfo.checkedAt < ttl) {
     return cachedInfo;
   }
 
@@ -196,7 +211,7 @@ export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo
       const offlineResult: PluginUpdateInfo = {
         currentVersion,
         latestVersion: null,
-        currentSha,
+        currentSha: currentSha ? currentSha.slice(0, 7) : null,
         latestSha: null,
         latestCommitMessage: null,
         latestCommitDate: null,
@@ -209,8 +224,15 @@ export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo
       return offlineResult;
     }
 
-    const versionBehind = latestVersion !== null && compareSemver(latestVersion, currentVersion) > 0;
-    const shaBehind = currentSha !== null && latestSha !== null && !latestSha.startsWith(currentSha) && !currentSha.startsWith(latestSha);
+    const versionCmp = latestVersion !== null ? compareSemver(latestVersion, currentVersion) : 0;
+    const versionBehind = versionCmp > 0;
+    const shaDiffers =
+      currentSha !== null &&
+      latestSha !== null &&
+      !latestSha.startsWith(currentSha) &&
+      !currentSha.startsWith(latestSha);
+    const shaBehind =
+      shaDiffers && versionCmp >= 0 && !(await isAncestorOfHead(root, latestSha!));
     const hasUpdate = versionBehind || shaBehind;
 
     const info: PluginUpdateInfo = {

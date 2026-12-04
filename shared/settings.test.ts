@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseCustomMcpServers, resolveEnabledCustomMcpServers } from "./settings";
+import {
+  parseCustomMcpServers,
+  resolveCustomMcpOAuthConfigs,
+  resolveEnabledCustomMcpServers,
+  serializeCustomMcpServers,
+} from "./settings";
 
 describe("custom MCP server settings", () => {
   it("parses wrapped mcpServers and direct maps for stdio, http, and sse", () => {
@@ -45,6 +50,46 @@ describe("custom MCP server settings", () => {
     expect(resolved.notion).toMatchObject({
       type: "http",
       headers: { Authorization: "Bearer secret-123" },
+    });
+  });
+
+  it("preserves per-server oauth blocks when serializing after UI edits", () => {
+    const original = JSON.stringify({
+      mcpServers: {
+        snowflake: {
+          type: "http",
+          url: "https://acme.snowflakecomputing.com/api/v2/mcp",
+          oauth: {
+            clientId: "${SF_CLIENT_ID}",
+            clientSecret: "${SF_CLIENT_SECRET}",
+            callbackHost: "localhost",
+            callbackPort: 19876,
+            callbackPath: "/oauth/callback",
+          },
+        },
+      },
+    });
+    const parsed = parseCustomMcpServers(original);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const updatedJson = serializeCustomMcpServers(
+      {
+        ...parsed.servers,
+        notion: { type: "http", url: "https://mcp.notion.com/mcp", alwaysLoad: false },
+      },
+      original,
+    );
+    const oauth = resolveCustomMcpOAuthConfigs(updatedJson, {
+      SF_CLIENT_ID: "cid",
+      SF_CLIENT_SECRET: "csec",
+    });
+    expect(oauth.snowflake).toEqual({
+      clientId: "cid",
+      clientSecret: "csec",
+      callbackHost: "localhost",
+      callbackPort: 19876,
+      callbackPath: "/oauth/callback",
     });
   });
 });

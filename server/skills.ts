@@ -15,6 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -63,6 +64,13 @@ export interface SkillRepoStatus extends StoredSkillRepo {
 const MAX_SKILL_BYTES = 256 * 1024;
 const GIT_TIMEOUT_MS = 45_000;
 const GIT_LS_REMOTE_TIMEOUT_MS = 8_000;
+const SKILLS_CACHE_TTL_MS = 5_000;
+
+const skillsScanCache = new Map<string, { at: number; entries: SkillEntry[] }>();
+
+export function invalidateSkillsCache(): void {
+  skillsScanCache.clear();
+}
 
 function defaultReposBaseDir(): string {
   return path.join(os.homedir(), ".paseo", "genui-skill-repos");
@@ -288,6 +296,12 @@ function scanDirectory(
 }
 
 export function scanAllSkillsSync(cwd?: string | null, home = os.homedir()): SkillEntry[] {
+  const cacheKey = `${home}\0${cwd ?? ""}`;
+  const cached = skillsScanCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < SKILLS_CACHE_TTL_MS) {
+    return cached.entries;
+  }
+
   const globalRoots = allowedGlobalRoots(home);
   const roots: { dir: string; source: string; lazy: boolean }[] = [
     ...(cwd
@@ -320,12 +334,117 @@ export function scanAllSkillsSync(cwd?: string | null, home = os.homedir()): Ski
   for (const root of roots) {
     scanDirectory(root.dir, root.source, root.lazy, reposByLocalPath, seen, out);
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  const sorted = out.sort((a, b) => a.name.localeCompare(b.name));
+  skillsScanCache.set(cacheKey, { at: Date.now(), entries: sorted });
+  return sorted;
+}
+
+async function scanDirectoryAsync(
+  dir: string,
+  source: string,
+  lazy: boolean,
+  reposByLocalPath: ReadonlyMap<string, string>,
+  seen: Set<string>,
+  out: SkillEntry[],
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    const entryDir = path.join(dir, entry);
+    const skillFile = path.join(entryDir, "SKILL.md");
+    try {
+      const st = await stat(skillFile);
+      if (!st.isFile() || st.size > MAX_SKILL_BYTES) continue;
+      const raw = await readFile(skillFile, "utf8");
+      const parsed = parseSkillMarkdown(raw, entry);
+      const key = parsed.name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      let repoId: string | undefined;
+      try {
+        const real = await realpath(entryDir);
+        for (const [repoPath, id] of reposByLocalPath.entries()) {
+          if (real === repoPath || real.startsWith(`${repoPath}${path.sep}`)) {
+            repoId = id;
+            break;
+          }
+        }
+      } catch {
+        // Ignore realpath failures
+      }
+
+      out.push({
+        name: parsed.name,
+        description: parsed.description,
+        source: repoId ? `git:${repoId}` : source,
+        path: skillFile,
+        body: parsed.body,
+        raw,
+        editable: !repoId,
+        lazy,
+        ...(repoId ? { repoId } : {}),
+        frontmatterTokens: estTokens(parsed.frontmatter || parsed.description),
+        fullTokens: estTokens(raw),
+      });
+    } catch {
+      // Ignore missing or unreadable skill entry
+    }
+  }
+}
+
+export async function scanAllSkills(cwd?: string | null, home = os.homedir()): Promise<SkillEntry[]> {
+  const cacheKey = `${home}\0${cwd ?? ""}`;
+  const cached = skillsScanCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < SKILLS_CACHE_TTL_MS) {
+    return cached.entries;
+  }
+
+  const globalRoots = allowedGlobalRoots(home);
+  const roots: { dir: string; source: string; lazy: boolean }[] = [
+    ...(cwd
+      ? [
+          { dir: path.join(cwd, ".agents", "skills"), source: "workspace", lazy: false },
+          { dir: path.join(cwd, ".claude", "skills"), source: "workspace", lazy: false },
+          { dir: path.join(cwd, ".codex", "skills"), source: "workspace", lazy: false },
+          { dir: path.join(cwd, ".pi", "skills"), source: "workspace", lazy: false },
+        ]
+      : []),
+    { dir: globalRoots.lazy, source: "lazy", lazy: true },
+    { dir: globalRoots.agents, source: "agents", lazy: false },
+    { dir: globalRoots.pi, source: "pi", lazy: false },
+    { dir: globalRoots.claude, source: "claude", lazy: false },
+    { dir: globalRoots.codex, source: "codex", lazy: false },
+  ];
+
+  const repos = readReposManifest();
+  const reposByLocalPath = new Map<string, string>();
+  for (const repo of repos) {
+    try {
+      reposByLocalPath.set(await realpath(repo.localPath), repo.id);
+    } catch {
+      reposByLocalPath.set(path.resolve(repo.localPath), repo.id);
+    }
+  }
+
+  const seen = new Set<string>();
+  const out: SkillEntry[] = [];
+  for (const root of roots) {
+    await scanDirectoryAsync(root.dir, root.source, root.lazy, reposByLocalPath, seen, out);
+  }
+  const sorted = out.sort((a, b) => a.name.localeCompare(b.name));
+  skillsScanCache.set(cacheKey, { at: Date.now(), entries: sorted });
+  return sorted;
 }
 
 export async function listInstalledSkills(paseo: PaseoApi, agentId?: string): Promise<SkillEntry[]> {
   const cwd = agentId ? await resolveAgentCwd(paseo, agentId) : null;
-  return scanAllSkillsSync(cwd);
+  return scanAllSkills(cwd);
 }
 
 /** Searches lazy (MCP-only) skills by keyword, falling back to all installed skills if requested. */
@@ -435,6 +554,7 @@ export async function saveLocalSkill(
           ? `${input.raw.replace(/\r\n?/g, "\n").trimEnd()}\n`
           : formatSkillMarkdown(input.name ?? path.basename(path.dirname(input.existingPath)), input.description ?? "", input.body ?? "");
       writeFileSync(input.existingPath, content, "utf8");
+      invalidateSkillsCache();
       return { ok: true, path: input.existingPath };
     }
 
@@ -453,6 +573,7 @@ export async function saveLocalSkill(
         ? `${input.raw.replace(/\r\n?/g, "\n").trimEnd()}\n`
         : formatSkillMarkdown(rawName, input.description ?? "", input.body ?? "");
     writeFileSync(skillFile, content, "utf8");
+    invalidateSkillsCache();
     return { ok: true, path: skillFile };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -477,6 +598,7 @@ export function deleteLocalSkill(
     } else {
       rmSync(skillDir, { recursive: true, force: true });
     }
+    invalidateSkillsCache();
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -671,6 +793,7 @@ export async function addSkillRepo(
       updatedAt: now,
     };
     writeReposManifest([...repos, stored], manifestPath);
+    invalidateSkillsCache();
     return { ok: true, repo: { ...stored, hasUpdate: false, lastCheckedAt: now } };
   } catch (err) {
     if (existsSync(localPath)) {
@@ -714,6 +837,7 @@ export async function updateSkillRepo(
     const next = [...repos];
     next[idx] = updated;
     writeReposManifest(next, manifestPath);
+    invalidateSkillsCache();
     return { ok: true, repo: { ...updated, remoteSha: currentSha, hasUpdate: false, lastCheckedAt: now } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -754,6 +878,7 @@ export function removeSkillRepo(
       repos.filter((r) => r.id !== id),
       manifestPath,
     );
+    invalidateSkillsCache();
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -828,6 +953,7 @@ export function toggleLocalSkillMode(
     }
 
     moveDirectory(srcDir, dstDir);
+    invalidateSkillsCache();
     return { ok: true, lazy: nextLazy, path: path.join(dstDir, "SKILL.md") };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -866,6 +992,7 @@ export function toggleSkillRepoMode(
     const next = [...repos];
     next[idx] = updated;
     writeReposManifest(next, manifestPath);
+    invalidateSkillsCache();
     return { ok: true, repo: { ...updated, hasUpdate: false } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

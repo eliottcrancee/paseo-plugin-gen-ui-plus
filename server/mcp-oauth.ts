@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { PLUGIN_VERSION } from "../shared/version";
+import { isPublicAddress } from "./web/address";
 
 export interface StoredOAuthRecord {
   serverUrl: string;
@@ -31,6 +33,7 @@ export interface OAuthStatusSummary {
 export interface StaticOAuthOptions {
   readonly clientId?: string;
   readonly clientSecret?: string;
+  readonly callbackHost?: "127.0.0.1" | "localhost";
   readonly callbackPort?: number;
   readonly callbackPath?: string;
   readonly scope?: string;
@@ -72,10 +75,47 @@ const REFRESH_BUFFER_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 12_000;
 
 const pendingFlowsByUrl = new Map<string, PendingFlow>();
+const inFlightRefreshes = new Map<string, Promise<string | null>>();
 const lastErrorByUrl = new Map<string, string>();
 const publicProbeCache = new Map<string, { isPublic: boolean; checkedAt: number }>();
 const PUBLIC_PROBE_TTL_MS = 10 * 60 * 1000;
 const PUBLIC_PROBE_TIMEOUT_MS = 5_000;
+
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+}
+
+/**
+ * Validates that an OAuth endpoint URL uses `https:` (or `http:` on loopback when allowed),
+ * has no embedded credentials, and does not point to a private/link-local IP literal.
+ */
+export function validateOAuthEndpointUrl(rawUrl: string, allowLoopbackHttp = false): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid OAuth endpoint URL: "${rawUrl}"`);
+  }
+  const host = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+    ? parsed.hostname.slice(1, -1)
+    : parsed.hostname;
+  const loopback = isLoopbackHost(host);
+  if (parsed.protocol === "http:") {
+    if (!allowLoopbackHttp || !loopback) {
+      throw new Error(`Refused insecure OAuth endpoint URL: "${rawUrl}" (HTTPS required).`);
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw new Error(`Refused OAuth endpoint with unsupported protocol "${parsed.protocol}".`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Refused OAuth endpoint URL containing embedded credentials.");
+  }
+  if (!loopback && isIP(host) !== 0 && !isPublicAddress(host)) {
+    throw new Error(`Refused OAuth endpoint pointing to non-public address "${host}".`);
+  }
+  return parsed;
+}
 
 async function probeMcpServer(serverUrl: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<{
   status: number;
@@ -97,7 +137,7 @@ async function probeMcpServer(serverUrl: string, timeoutMs = FETCH_TIMEOUT_MS): 
         params: {
           protocolVersion: "2025-06-18",
           capabilities: {},
-          clientInfo: { name: "paseo-gen-ui-plus", version: "0.5.1" },
+          clientInfo: { name: "paseo-gen-ui-plus", version: PLUGIN_VERSION },
         },
       }),
       signal: controller.signal,
@@ -207,8 +247,15 @@ async function discoverProtectedResource(
   hintedUrl?: string,
 ): Promise<{ metadata: ProtectedResourceMetadata | null; scopeFromHeader?: string }> {
   const parsed = new URL(serverUrl);
+  const allowLoopback = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
   const candidates: string[] = [];
-  if (hintedUrl) candidates.push(hintedUrl);
+  if (hintedUrl) {
+    try {
+      candidates.push(validateOAuthEndpointUrl(hintedUrl, allowLoopback).toString());
+    } catch {
+      // Ignore unsafe or malformed WWW-Authenticate resource_metadata hint.
+    }
+  }
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   if (cleanPath && cleanPath !== "/") {
     candidates.push(`${parsed.origin}/.well-known/oauth-protected-resource${cleanPath}`);
@@ -226,8 +273,8 @@ async function discoverProtectedResource(
   return { metadata: null };
 }
 
-async function discoverAuthServer(authServerUrl: string): Promise<AuthServerMetadata> {
-  const parsed = new URL(authServerUrl);
+async function discoverAuthServer(authServerUrl: string, allowLoopback = false): Promise<AuthServerMetadata> {
+  const parsed = validateOAuthEndpointUrl(authServerUrl, allowLoopback);
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   const candidates: string[] = [];
   if (cleanPath && cleanPath !== "/") {
@@ -243,11 +290,16 @@ async function discoverAuthServer(authServerUrl: string): Promise<AuthServerMeta
       headers: { Accept: "application/json" },
     });
     if (res.ok && res.data?.authorization_endpoint && res.data?.token_endpoint) {
+      const authEndpoint = validateOAuthEndpointUrl(res.data.authorization_endpoint, allowLoopback).toString();
+      const tokenEndpoint = validateOAuthEndpointUrl(res.data.token_endpoint, allowLoopback).toString();
+      const registrationEndpoint = res.data.registration_endpoint
+        ? validateOAuthEndpointUrl(res.data.registration_endpoint, allowLoopback).toString()
+        : undefined;
       return {
         issuer: res.data.issuer,
-        authorization_endpoint: res.data.authorization_endpoint,
-        token_endpoint: res.data.token_endpoint,
-        registration_endpoint: res.data.registration_endpoint,
+        authorization_endpoint: authEndpoint,
+        token_endpoint: tokenEndpoint,
+        registration_endpoint: registrationEndpoint,
         scopes_supported: res.data.scopes_supported,
       };
     }
@@ -349,23 +401,6 @@ async function exchangeToken(params: {
     };
   } finally {
     clearTimeout(timer);
-  }
-}
-
-function openExternalUrl(url: string): void {
-  try {
-    if (process.platform === "darwin") {
-      const child = spawn("open", [url], { detached: true, stdio: "ignore" });
-      child.unref();
-    } else if (process.platform === "win32") {
-      const child = spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" });
-      child.unref();
-    } else {
-      const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
-      child.unref();
-    }
-  } catch {
-    // Non-fatal: the UI also displays the link so the user can open it manually.
   }
 }
 
@@ -495,9 +530,11 @@ export async function startMcpOAuthFlow(
     }
 
     // Step 2: Discover Protected Resource & Authorization Server metadata.
+    const parsedServerUrl = new URL(serverUrl);
+    const allowLoopback = parsedServerUrl.protocol === "http:" && isLoopbackHost(parsedServerUrl.hostname);
     const { metadata: prm } = await discoverProtectedResource(serverUrl, resourceMetadataHint);
-    const authServerUrl = prm?.authorization_servers?.[0] ?? new URL(serverUrl).origin;
-    const asm = await discoverAuthServer(authServerUrl);
+    const authServerUrl = prm?.authorization_servers?.[0] ?? parsedServerUrl.origin;
+    const asm = await discoverAuthServer(authServerUrl, allowLoopback);
     const resource = prm?.resource ?? serverUrl;
     const scope =
       options?.scope ??
@@ -581,9 +618,10 @@ export async function startMcpOAuthFlow(
         });
     });
 
+    const callbackHost = options?.callbackHost ?? "127.0.0.1";
     const port = await new Promise<number>((resolve, reject) => {
       callbackServer.once("error", reject);
-      callbackServer.listen(requestedPort, "127.0.0.1", () => {
+      callbackServer.listen(requestedPort, callbackHost, () => {
         const addr = callbackServer.address();
         if (addr && typeof addr === "object") {
           resolve(addr.port);
@@ -593,7 +631,7 @@ export async function startMcpOAuthFlow(
       });
     });
 
-    const redirectUri = `http://127.0.0.1:${port}${callbackPath}`;
+    const redirectUri = `http://${callbackHost}:${port}${callbackPath}`;
 
     // Step 4: Use pre-configured static OAuth client (e.g. Snowflake) or Dynamic Client Registration (RFC 7591).
     let clientId: string;
@@ -618,7 +656,7 @@ export async function startMcpOAuthFlow(
         return {
           ok: false,
           error:
-            'Server does not support Dynamic Client Registration. Add "oauth": { "clientId": "...", "clientSecret": "...", "callbackPort": 19876, "callbackPath": "/oauth/callback" } in raw JSON.',
+            'Server does not support Dynamic Client Registration. Add "oauth": { "clientId": "...", "clientSecret": "...", "callbackHost": "127.0.0.1", "callbackPort": 19876, "callbackPath": "/oauth/callback" } in raw JSON (redirect URI: http://127.0.0.1:19876/oauth/callback, or set callbackHost to "localhost").',
         };
       }
       try {
@@ -632,7 +670,7 @@ export async function startMcpOAuthFlow(
     }
 
     // Step 5: Build authorization URL with PKCE S256.
-    const authUrlObj = new URL(asm.authorization_endpoint);
+    const authUrlObj = validateOAuthEndpointUrl(asm.authorization_endpoint, allowLoopback);
     authUrlObj.searchParams.set("response_type", "code");
     authUrlObj.searchParams.set("client_id", clientId);
     authUrlObj.searchParams.set("redirect_uri", redirectUri);
@@ -665,7 +703,6 @@ export async function startMcpOAuthFlow(
     pendingFlowsByUrl.set(serverUrl, flowRef);
 
     const authUrl = authUrlObj.toString();
-    openExternalUrl(authUrl);
     return { ok: true, authUrl };
   } catch (err) {
     closePendingFlow(serverUrl);
@@ -759,12 +796,18 @@ export async function getMcpOAuthStatusesWithProbe(
 /**
  * Returns a valid OAuth access token for the given MCP server URL,
  * automatically refreshing via `refresh_token` if the access token is near expiry.
+ * Concurrent refresh attempts for the same URL are deduplicated to avoid
+ * invalidating rotating refresh tokens.
  */
 export async function getValidMcpOAuthToken(
   rawUrl: string,
   storePath = DEFAULT_STORE_PATH,
 ): Promise<string | null> {
   const key = normalizeServerUrl(rawUrl);
+  const inflightKey = `${storePath}\0${key}`;
+  const existingRefresh = inFlightRefreshes.get(inflightKey);
+  if (existingRefresh) return existingRefresh;
+
   const records = readStore(storePath);
   const record = records[key];
   if (!record?.accessToken) return null;
@@ -780,31 +823,41 @@ export async function getValidMcpOAuthToken(
     return null;
   }
 
-  try {
-    const body = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: record.refreshToken,
-      client_id: record.clientId,
-    });
-    if (record.clientSecret) body.set("client_secret", record.clientSecret);
-    if (record.resource) body.set("resource", record.resource);
+  const refreshPromise = (async (): Promise<string | null> => {
+    try {
+      const allowLoopback = isLoopbackHost(new URL(key).hostname);
+      const tokenEndpoint = validateOAuthEndpointUrl(record.tokenEndpoint, allowLoopback).toString();
+      const body = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: record.refreshToken!,
+        client_id: record.clientId,
+      });
+      if (record.clientSecret) body.set("client_secret", record.clientSecret);
+      if (record.resource) body.set("resource", record.resource);
 
-    const refreshed = await exchangeToken({ tokenEndpoint: record.tokenEndpoint, body });
-    const updated: StoredOAuthRecord = {
-      ...record,
-      accessToken: refreshed.accessToken,
-      refreshToken: refreshed.refreshToken ?? record.refreshToken,
-      tokenType: refreshed.tokenType ?? record.tokenType,
-      scope: refreshed.scope ?? record.scope,
-      expiresAt: refreshed.expiresAt,
-      updatedAt: Date.now(),
-    };
-    records[key] = updated;
-    writeStore(records, storePath);
-    return updated.accessToken;
-  } catch {
-    return null;
-  }
+      const refreshed = await exchangeToken({ tokenEndpoint, body });
+      const latestRecords = readStore(storePath);
+      const updated: StoredOAuthRecord = {
+        ...record,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken ?? record.refreshToken,
+        tokenType: refreshed.tokenType ?? record.tokenType,
+        scope: refreshed.scope ?? record.scope,
+        expiresAt: refreshed.expiresAt,
+        updatedAt: Date.now(),
+      };
+      latestRecords[key] = updated;
+      writeStore(latestRecords, storePath);
+      return updated.accessToken;
+    } catch {
+      return null;
+    } finally {
+      inFlightRefreshes.delete(inflightKey);
+    }
+  })();
+
+  inFlightRefreshes.set(inflightKey, refreshPromise);
+  return refreshPromise;
 }
 
 export function clearMcpOAuthToken(rawUrl: string, storePath = DEFAULT_STORE_PATH): boolean {
