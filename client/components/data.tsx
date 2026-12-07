@@ -1,6 +1,6 @@
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/react-native";
 import { InlineMarkdown } from "../markdown";
-import { buildChartHtml, CHART_TYPES, normalizeLineDash, wheelTone, type ChartSpecInfo } from "../../shared/logic/chartHtml";
+import { buildChartHtml, CHART_TYPES, chartColor, normalizeLineDash, type ChartSpecInfo } from "../../shared/logic/chartHtml";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../shared/logic/calendarMath";
@@ -124,12 +124,16 @@ export function Table({ props }: { props: Props }) {
 interface ParsedSeries {
   name: string;
   values: (number | null)[];
-  tone: Tone;
+  tone?: Tone;
   dashed?: boolean;
   lineDash?: string | null;
   strokeWidth?: number;
   fillOpacity?: number;
   pointRadius?: number;
+}
+
+function seriesFillColor(theme: Parameters<typeof toneColor>[0], seriesTone: Tone | undefined, index: number): string {
+  return seriesTone !== undefined ? toneColor(theme, seriesTone) : chartColor(index);
 }
 
 /** A chart value read with its unit, the way the SVG charts print them. */
@@ -144,15 +148,14 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
       {
         name: "Value",
         values: raw.map((v) => finiteNumber(v)),
-        tone: "info",
       },
     ];
   }
   if (isObject(raw)) {
-    // A series with no tone of its own takes the next wheel color, the way the SVG charts do.
-    return Object.entries(raw).map(([name, entry], idx) => {
+    // A series with no explicit tone takes its distinct categorical palette color, matching the SVG charts.
+    return Object.entries(raw).map(([name, entry]) => {
       if (Array.isArray(entry)) {
-        return { name, values: entry.map((v) => finiteNumber(v)), tone: wheelTone(idx) };
+        return { name, values: entry.map((v) => finiteNumber(v)) };
       }
       if (isObject(entry) && Array.isArray(entry.values)) {
         const sw = finiteNumber(entry.strokeWidth);
@@ -161,7 +164,7 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
         return {
           name,
           values: entry.values.map((v) => finiteNumber(v)),
-          tone: entry.tone !== undefined ? tone(entry.tone as never) : wheelTone(idx),
+          ...(entry.tone !== undefined ? { tone: tone(entry.tone as never) } : {}),
           dashed: typeof entry.dashed === "boolean" ? entry.dashed : undefined,
           ...(entry.lineDash !== undefined ? { lineDash: normalizeLineDash(entry.lineDash) } : {}),
           ...(sw !== null ? { strokeWidth: sw } : {}),
@@ -169,7 +172,7 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
           ...(pr !== null ? { pointRadius: pr } : {}),
         };
       }
-      return { name, values: [], tone: wheelTone(idx) };
+      return { name, values: [] };
     });
   }
   return [];
@@ -312,7 +315,7 @@ function ChartNative({ spec }: { spec: ChartSpecInfo }) {
                   width: 8,
                   height: 8,
                   borderRadius: 4,
-                  backgroundColor: toneColor(theme, s.tone),
+                  backgroundColor: seriesFillColor(theme, s.tone, idx),
                 }}
               />
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{s.name}</Text>
@@ -400,7 +403,7 @@ function ChartNativeColumns({ spec }: { spec: ChartSpecInfo }) {
                   return (
                     <View
                       key={si}
-                      style={{ height: (v / extent) * boxH, backgroundColor: toneColor(theme, s.tone) }}
+                      style={{ height: (v / extent) * boxH, backgroundColor: seriesFillColor(theme, s.tone, si) }}
                     />
                   );
                 })}
@@ -415,7 +418,7 @@ function ChartNativeColumns({ spec }: { spec: ChartSpecInfo }) {
                     style={{
                       width: spec.series.length > 1 ? `${Math.round(74 / spec.series.length)}%` : "52%",
                       height: Math.max(2, (v / extent) * boxH),
-                      backgroundColor: toneColor(theme, s.tone),
+                      backgroundColor: seriesFillColor(theme, s.tone, si),
                       borderTopLeftRadius: 3,
                       borderTopRightRadius: 3,
                     }}
@@ -447,7 +450,7 @@ function ChartNativePie({ spec }: { spec: ChartSpecInfo }) {
           return share > 0 ? (
             <View
               key={`${slice.label}:${i}`}
-              style={{ width: `${share}%`, backgroundColor: toneColor(theme, wheelTone(i)) }}
+              style={{ width: `${share}%`, backgroundColor: chartColor(i) }}
             />
           ) : null;
         })}
@@ -455,7 +458,7 @@ function ChartNativePie({ spec }: { spec: ChartSpecInfo }) {
       {slices.map((slice, i) => (
         <View key={`${slice.label}:${i}:row`} style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: toneColor(theme, wheelTone(i)) }} />
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: chartColor(i) }} />
             <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{slice.label}</Text>
           </View>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
@@ -472,7 +475,7 @@ function ChartNativeFunnel({ spec }: { spec: ChartSpecInfo }) {
   const first = spec.series[0];
   if (!first) return <ErrorLine message="Chart series is empty" />;
   const stages = funnelStages(spec.labels, first.values);
-  const barColor = toneColor(theme, first.tone);
+  const barColor = (i: number) => seriesFillColor(theme, first.tone, i);
   return (
     <View style={{ gap: 8 }}>
       {stages.map((stage, i) => (
@@ -493,8 +496,8 @@ function ChartNativeFunnel({ spec }: { spec: ChartSpecInfo }) {
               style={{
                 width: `${Math.max(2, Math.min(100, stage.width * 100))}%`,
                 height: "100%",
-                backgroundColor: barColor,
-                opacity: 1 - (i / Math.max(1, stages.length - 1)) * 0.5,
+                backgroundColor: barColor(i),
+                opacity: first.tone !== undefined ? 1 - (i / Math.max(1, stages.length - 1)) * 0.5 : 0.9,
                 borderRadius: 6,
               }}
             />
@@ -593,7 +596,7 @@ function ChartNativeRows({ spec, fmtVal }: { spec: ChartSpecInfo; fmtVal: (v: nu
                     style={{
                       width: `${pct}%`,
                       height: "100%",
-                      backgroundColor: toneColor(theme, s.tone),
+                      backgroundColor: seriesFillColor(theme, s.tone, sIdx),
                       borderRadius: 4,
                     }}
                   />
@@ -719,7 +722,6 @@ export function SegmentedBar({ props }: { props: Props }) {
     return [{ label: text(rec.label), value: val, tone: tone(rec.tone) }];
   });
   const shares = percentages(parts.map((p) => p.value));
-  const tones: Tone[] = ["info", "good", "warn", "bad", "neutral"];
 
   return (
     <View style={{ gap: 8 }}>
@@ -734,13 +736,13 @@ export function SegmentedBar({ props }: { props: Props }) {
         }}
       >
         {parts.map((part, idx) => {
-          const t = part.tone === "neutral" ? tones[idx % tones.length]! : part.tone;
+          const color = part.tone === "neutral" ? chartColor(idx) : toneColor(theme, part.tone);
           return (
             <View
               key={idx}
               style={{
                 flex: Math.max(1, shares[idx] ?? 1),
-                backgroundColor: toneColor(theme, t),
+                backgroundColor: color,
               }}
             />
           );
@@ -748,10 +750,10 @@ export function SegmentedBar({ props }: { props: Props }) {
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
         {parts.map((part, idx) => {
-          const t = part.tone === "neutral" ? tones[idx % tones.length]! : part.tone;
+          const color = part.tone === "neutral" ? chartColor(idx) : toneColor(theme, part.tone);
           return (
             <View key={idx} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: toneColor(theme, t) }} />
+              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color }} />
               <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
                 {part.label}:{" "}
                 <Text style={{ color: theme.colors.foregroundMuted }}>

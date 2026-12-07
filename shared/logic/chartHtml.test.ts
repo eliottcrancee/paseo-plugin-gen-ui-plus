@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   buildChartHtml,
+  CHART_PALETTE,
   CHART_TYPES,
+  chartColor,
   normalizeLineDash,
   wheelTone,
   type ChartSeriesSpec,
@@ -152,6 +154,24 @@ describe("chart html", () => {
     expect(html).toContain('stroke="var(--warning)"');
     // The legend agrees with the strokes.
     expect(html).toContain("background:var(--warning)");
+  });
+
+  it("assigns distinct categorical palette colors when series omit tone", () => {
+    const html = buildChartHtml(
+      spec({
+        type: "line",
+        series: [
+          { name: "Series 1", dashed: false, values: [1, 2, 3] },
+          { name: "Series 2", dashed: false, values: [2, 3, 4] },
+          { name: "Series 3", dashed: false, values: [3, 2, 1] },
+        ],
+      }),
+    );
+    expect(html).toContain(`stroke="${CHART_PALETTE[0]}"`);
+    expect(html).toContain(`stroke="${CHART_PALETTE[1]}"`);
+    expect(html).toContain(`stroke="${CHART_PALETTE[2]}"`);
+    expect(new Set(CHART_PALETTE).size).toBe(CHART_PALETTE.length);
+    expect(chartColor(CHART_PALETTE.length)).toBe(chartColor(0));
   });
 
   it("wraps the colour wheel so every series stays in the theme", () => {

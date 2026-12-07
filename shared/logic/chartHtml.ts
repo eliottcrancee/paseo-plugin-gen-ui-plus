@@ -26,7 +26,7 @@ export type ChartType = "bar" | "line" | "area" | "pie" | "scatter" | "radar" | 
 
 export interface ChartSeriesSpec {
   readonly name: string;
-  readonly tone: Tone;
+  readonly tone?: Tone;
   readonly dashed: boolean;
   readonly lineDash?: string | null;
   readonly strokeWidth?: number;
@@ -122,29 +122,53 @@ const TONE_VAR: Record<Tone, string> = {
   neutral: "var(--muted-foreground)",
 };
 
+/**
+ * High-contrast 10-color categorical palette legible on both light and dark themes,
+ * so multi-series charts, pies, and segmented bars stay clearly distinguishable
+ * instead of collapsing into similar accent/green theme shades.
+ */
+export const CHART_PALETTE: readonly string[] = [
+  "#3b82f6", // blue
+  "#f97316", // orange
+  "#a855f7", // purple
+  "#10b981", // emerald
+  "#f43f5e", // rose
+  "#06b6d4", // cyan
+  "#eab308", // amber
+  "#6366f1", // indigo
+  "#ec4899", // pink
+  "#14b8a6", // teal
+];
+
+/** The nth categorical chart color, wrapping cleanly past 10 series/slices. */
+export function chartColor(index: number): string {
+  return CHART_PALETTE[((index % CHART_PALETTE.length) + CHART_PALETTE.length) % CHART_PALETTE.length]!;
+}
+
 const WHEEL: readonly Tone[] = ["info", "good", "warn", "bad", "neutral"];
 
-/** The nth wheel tone, so a multi-series chart and the native fallback agree on colors. */
+/** The nth wheel tone (kept for semantic tone fallbacks). */
 export function wheelTone(index: number): Tone {
   return WHEEL[((index % WHEEL.length) + WHEEL.length) % WHEEL.length]!;
 }
 
-/** A pie slice's color: slices are not series, so they take the wheel by position. */
+/** A pie slice's color: slices are not series, so they take the categorical palette by position. */
 function sliceColor(index: number): string {
-  return TONE_VAR[wheelTone(index)];
+  return chartColor(index);
 }
 
 /**
- * A series' color: the tone it set for itself, else its position on the wheel.
- * The native fallback paints series by tone the same way.
+ * A series' color: the semantic tone it explicitly requested, else its distinct
+ * position in the 10-color categorical chart palette.
  */
 function seriesColor(series: readonly ChartSeriesSpec[], index: number): string {
-  return TONE_VAR[series[index]?.tone ?? wheelTone(index)];
+  const explicitTone = series[index]?.tone;
+  return explicitTone !== undefined ? TONE_VAR[explicitTone] : chartColor(index);
 }
 
-/** Past the first wheel lap the repeats read lighter, so ten series stay distinct. */
+/** Past the first palette lap the repeats read lighter, so >10 series stay distinct. */
 function opacityOf(index: number): number {
-  return index < WHEEL.length ? 1 : 0.55;
+  return index < CHART_PALETTE.length ? 1 : 0.6;
 }
 
 function esc(value: string): string {
@@ -876,7 +900,7 @@ function funnelSvg(spec: ChartSpecInfo): string {
   const usable = width - pad * 2;
   const cx = width / 2;
   const stageH = (height - 16) / stages.length;
-  const tone = spec.series[0]?.tone ?? "info";
+  const explicitTone = spec.series[0]?.tone;
 
   const parts: string[] = [];
   stages.forEach((stage, i) => {
@@ -886,11 +910,12 @@ function funnelSvg(spec: ChartSpecInfo): string {
     // The trapezoid flows from the previous stage's width into this one's.
     const pw = usable * Math.max(previous, stage.width);
     const cw = usable * stage.width;
-    const col = TONE_VAR[tone];
+    const col = explicitTone !== undefined ? TONE_VAR[explicitTone] : chartColor(i);
+    const fillOp = explicitTone !== undefined ? 1 - (i / Math.max(1, stages.length - 1)) * 0.5 : 0.88;
     const shareText = i > 0 && stage.ofFirst !== null ? ` (${formatShare(stage.ofFirst)})` : "";
     const tip = tipAttrs(stage.label, null, `${printed(stage.value, spec.unit)}${shareText}`, col);
     parts.push(
-      `<path d="M${r2(cx - pw / 2)},${r2(y0)}L${r2(cx - cw / 2)},${r2(y1)}L${r2(cx + cw / 2)},${r2(y1)}L${r2(cx + pw / 2)},${r2(y0)}Z" fill="${col}" fill-opacity="${r2(1 - (i / Math.max(1, stages.length - 1)) * 0.5)}" stroke="var(--card)" stroke-width="1.5"${tip}/>`,
+      `<path d="M${r2(cx - pw / 2)},${r2(y0)}L${r2(cx - cw / 2)},${r2(y1)}L${r2(cx + cw / 2)},${r2(y1)}L${r2(cx + pw / 2)},${r2(y0)}Z" fill="${col}" fill-opacity="${r2(fillOp)}" stroke="var(--card)" stroke-width="1.5"${tip}/>`,
     );
     if (stage.width > 0.18) {
       parts.push(
