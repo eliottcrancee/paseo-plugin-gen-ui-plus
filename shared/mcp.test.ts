@@ -73,6 +73,13 @@ describe("genui MCP server", () => {
       "skills_search",
       "skills_read",
     ]);
+    for (const tool of tools) {
+      expect(tool.annotations?.readOnlyHint).toBe(true);
+      expect(tool.annotations?.destructiveHint).toBe(false);
+      expect(tool.annotations?.idempotentHint).toBe(true);
+    }
+    const checkUiTool = tools.find((t) => t.name === "genui_check_ui");
+    expect(checkUiTool?.annotations?.openWorldHint).toBe(false);
   });
 
   it("filters components by group and keyword in genui_list_components", () => {

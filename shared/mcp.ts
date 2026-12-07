@@ -29,10 +29,19 @@ export const COMPONENT_GROUPS: readonly ComponentGroup[] = [
   "Evidence",
 ];
 
+export interface McpToolAnnotations {
+  readonly title?: string;
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: McpToolAnnotations;
 }
 
 export interface McpToolCallResult {
@@ -115,6 +124,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      title: "Gen-UI Guide",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "genui_list_components",
@@ -135,6 +151,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      title: "List Gen-UI Components",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "genui_examples",
@@ -154,6 +177,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ["components"],
       additionalProperties: false,
     },
+    annotations: {
+      title: "Gen-UI Examples",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "genui_check_ui",
@@ -169,6 +199,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       required: ["spec"],
       additionalProperties: false,
+    },
+    annotations: {
+      title: "Check Gen-UI Spec",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
   {
@@ -191,6 +228,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       required: ["query"],
       additionalProperties: false,
+    },
+    annotations: {
+      title: "Web Search",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -219,6 +263,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ["url"],
       additionalProperties: false,
     },
+    annotations: {
+      title: "Web Fetch",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: "skills_search",
@@ -240,6 +291,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      title: "Search Skills",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "skills_read",
@@ -255,6 +313,13 @@ export const GENUI_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
       required: ["name"],
       additionalProperties: false,
+    },
+    annotations: {
+      title: "Read Skill",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
 ];
