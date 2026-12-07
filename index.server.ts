@@ -182,6 +182,8 @@ export default function contribute(server: PluginServerContext) {
 
   const pendingInitByKey = new Map<string, CapturedAgentInit>();
   const initByAgentId = new Map<string, CapturedAgentInit>();
+  const PENDING_TOKEN_TTL_MS = 30_000;
+  const pendingTokensByKey = new Map<string, { token: string; at: number }[]>();
   const initKey = (provider: string, cwd: string) => `${provider.toLowerCase()}:${cwd}`;
   const rememberInit = (config: Parameters<typeof snapshotAgentCreate>[0]) => {
     const snap = snapshotAgentCreate(config);
@@ -189,6 +191,30 @@ export default function contribute(server: PluginServerContext) {
     if (pendingInitByKey.size > 64) {
       const oldest = pendingInitByKey.keys().next().value;
       if (oldest !== undefined) pendingInitByKey.delete(oldest);
+    }
+  };
+  const queuePendingToken = (provider: string, cwd: string, token: string) => {
+    const key = initKey(provider, cwd);
+    const now = Date.now();
+    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
+    queue.push({ token, at: now });
+    if (queue.length > 32) queue.shift();
+    pendingTokensByKey.set(key, queue);
+  };
+  const bindPendingToken = (bridge: McpBridgeHandle, agentId: string, provider: string, cwd: string) => {
+    const key = initKey(provider, cwd);
+    const now = Date.now();
+    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
+    const next = queue.shift();
+    if (queue.length === 0) pendingTokensByKey.delete(key);
+    else pendingTokensByKey.set(key, queue);
+    if (next) {
+      bridge.bindCredential(next.token, {
+        agentId,
+        cwd,
+        storageDir: agentStorageDir(agentId),
+        kind: "agent",
+      });
     }
   };
 
@@ -201,7 +227,20 @@ export default function contribute(server: PluginServerContext) {
         if (oldest !== undefined) initByAgentId.delete(oldest);
       }
     }
+    if (bridgePromise !== null) {
+      void bridgePromise
+        .then((bridge) => bindPendingToken(bridge, agent.id, agent.provider, agent.cwd))
+        .catch(() => undefined);
+    }
   });
+
+  const revokeForAgent = (agentId: string, mode: "session" | "all") => {
+    if (bridgePromise !== null) {
+      void bridgePromise.then((bridge) => bridge.revokeAgent(agentId, mode)).catch(() => undefined);
+    }
+  };
+  const unsubscribeClosed = server.on("agent.closed", ({ agent }) => revokeForAgent(agent.id, "session"));
+  const unsubscribeArchived = server.on("agent.archived", ({ agent }) => revokeForAgent(agent.id, "all"));
 
   server.before("agent.create", async ({ request }) => {
     if (request.config.internal) return;
@@ -267,9 +306,15 @@ export default function contribute(server: PluginServerContext) {
       if (!nextMcpServers?.[GENUI_MCP_SERVER_NAME]) {
         try {
           const bridge = await ensureMcpBridge();
+          const token = bridge.issueCredential({
+            cwd: request.config.cwd,
+            storageDir: null,
+            kind: "agent",
+          });
+          queuePendingToken(request.config.provider, request.config.cwd, token);
           nextMcpServers = {
             ...nextMcpServers,
-            [GENUI_MCP_SERVER_NAME]: buildMcpServerConfig(bridge, request.config.cwd),
+            [GENUI_MCP_SERVER_NAME]: buildMcpServerConfig(bridge, token),
           };
           if (PREAPPROVE_MCP_PROVIDERS.has(request.config.provider.toLowerCase())) {
             const existingPreapproved = request.config.toolPolicy?.preapproved ?? [];
@@ -340,13 +385,36 @@ export default function contribute(server: PluginServerContext) {
   server.before("agent.session_open", async ({ request }) => {
     const storageDir = agentStorageDir(request.agentId);
     await mkdir(storageDir, { recursive: true }).catch(() => undefined);
+    const env: Record<string, string> = {
+      ...request.env,
+      BB_THREAD_STORAGE: storageDir,
+      PASEO_THREAD_STORAGE: storageDir,
+    };
+
+    const current = await settings.read();
+    const mcpEnabled =
+      current.status !== "ready" ||
+      (current.values.autoInstructions && current.values.instructionMode === "mcp");
+    if (mcpEnabled || bridgePromise !== null) {
+      try {
+        const bridge = await ensureMcpBridge();
+        bindPendingToken(bridge, request.agentId, request.provider, request.cwd);
+        const sessionToken = bridge.issueCredential({
+          agentId: request.agentId,
+          cwd: request.cwd,
+          storageDir,
+          kind: "session",
+        });
+        env.GENUI_MCP_SESSION_URL = bridge.url;
+        env.GENUI_MCP_SESSION_TOKEN = sessionToken;
+      } catch {
+        // Ignore if the local MCP bridge cannot bind in this environment.
+      }
+    }
+
     return {
       ...request,
-      env: {
-        ...request.env,
-        BB_THREAD_STORAGE: storageDir,
-        PASEO_THREAD_STORAGE: storageDir,
-      },
+      env,
     };
   });
 
@@ -528,6 +596,8 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     unsubscribeSettings();
     unsubscribeCreated();
+    unsubscribeClosed();
+    unsubscribeArchived();
     stopAllMcpOAuthFlows();
     if (bridgePromise !== null) {
       void bridgePromise.then((bridge) => bridge.close()).catch(() => undefined);

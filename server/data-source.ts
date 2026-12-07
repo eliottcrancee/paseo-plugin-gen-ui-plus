@@ -73,9 +73,27 @@ function contains(root: string, target: string): boolean {
   return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+const GENUI_STORAGE_BASE = "/tmp/opencode/genui-storage";
+const PRIVATE_GENUI_STORAGE_BASE = "/private/tmp/opencode/genui-storage";
+
 export function agentStorageDir(agentId: string): string {
   const safeId = agentId.replace(/[^A-Za-z0-9._-]/g, "_");
-  return path.join("/tmp/opencode/genui-storage", safeId);
+  return path.join(GENUI_STORAGE_BASE, safeId);
+}
+
+function isInsideOtherAgentStorage(target: string, allowedStorageRoot: string | null): boolean {
+  const inStorageBase =
+    contains(GENUI_STORAGE_BASE, target) ||
+    contains(PRIVATE_GENUI_STORAGE_BASE, target) ||
+    path.resolve(target) === GENUI_STORAGE_BASE ||
+    path.resolve(target) === PRIVATE_GENUI_STORAGE_BASE;
+  if (!inStorageBase) return false;
+  if (allowedStorageRoot === null) return true;
+  if (contains(allowedStorageRoot, target)) return false;
+  const privateAllowed = allowedStorageRoot.startsWith("/tmp/")
+    ? path.join("/private", allowedStorageRoot)
+    : allowedStorageRoot;
+  return !contains(privateAllowed, target);
 }
 
 const cwdCache = new Map<string, { at: number; cwd: string | null }>();
@@ -120,6 +138,7 @@ async function readConfinedFile(
   requested: string,
   maxBytes: number,
   refusalError: string,
+  isForbiddenRealTarget?: (realTarget: string) => boolean,
 ): Promise<AttemptOutcome> {
   if (!contains(root, target)) {
     return { ok: false, error: refusalError, outsideRoot: true };
@@ -143,7 +162,7 @@ async function readConfinedFile(
     return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
   }
 
-  if (!contains(realRoot, realTarget)) {
+  if (!contains(realRoot, realTarget) || isForbiddenRealTarget?.(realTarget)) {
     return { ok: false, error: refusalError, outsideRoot: true };
   }
 
@@ -175,7 +194,8 @@ async function readConfinedFile(
   }
 }
 
-function tempAttempts(target: string): Attempt[] {
+function tempAttempts(target: string, allowedStorageRoot: string | null): Attempt[] {
+  if (isInsideOtherAgentStorage(target, allowedStorageRoot)) return [];
   if (contains("/private/tmp", target)) return [{ root: "/private/tmp", target }];
   if (!contains("/tmp", target)) return [];
   return [
@@ -207,7 +227,7 @@ async function readScopedFile(
   } else if (path.isAbsolute(expandHome(requested))) {
     const target = path.resolve(expandHome(requested));
     attempts = [...inside(storageRoot, target), ...inside(workspaceCwd, target)].slice(0, 1);
-    if (attempts.length === 0) attempts = tempAttempts(target);
+    if (attempts.length === 0) attempts = tempAttempts(target, storageRoot);
     if (attempts.length === 0) attempts = extraRoots.flatMap((root) => inside(root, target)).slice(0, 1);
   } else {
     attempts = [
@@ -222,7 +242,15 @@ async function readScopedFile(
 
   let firstFailure: FileContent | undefined;
   for (const attempt of attempts) {
-    const result = await readConfinedFile(attempt.root, attempt.target, requested, maxBytes, AGENT_REFUSAL);
+    const isTempRoot = attempt.root === "/tmp" || attempt.root === "/private/tmp";
+    const result = await readConfinedFile(
+      attempt.root,
+      attempt.target,
+      requested,
+      maxBytes,
+      AGENT_REFUSAL,
+      isTempRoot ? (realTarget) => isInsideOtherAgentStorage(realTarget, storageRoot) : undefined,
+    );
     if (result.ok) return result;
     if (result.outsideRoot) return { ok: false, error: AGENT_REFUSAL };
     firstFailure ??= { ok: false, error: result.error };

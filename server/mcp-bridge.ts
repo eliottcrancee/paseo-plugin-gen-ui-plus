@@ -1,5 +1,5 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -9,18 +9,47 @@ import { handleMcpJsonRpc, type JsonRpcRequest, type McpDeps, type McpRequestCon
 import { packagePath } from "./data-source";
 
 const MAX_BODY_BYTES = 128 * 1024;
+const MAX_CREDENTIALS = 512;
+
+export type McpCredentialKind = "agent" | "session";
+
+export interface McpCredentialScope {
+  readonly agentId?: string | null;
+  readonly cwd: string | null;
+  readonly storageDir: string | null;
+  readonly kind?: McpCredentialKind;
+}
+
+export interface StartMcpBridgeOptions {
+  /** Override the runtime directory for discovery/grants files, or `null` to disable disk files (useful in tests). */
+  readonly runtimeDir?: string | null;
+}
 
 export interface McpBridgeHandle {
   readonly url: string;
-  readonly token: string;
   readonly discoveryFile: string | null;
   readonly stableStdioScript: string | null;
+  /** Issues a unique per-agent/session bearer token bound on the daemon to `scope`. */
+  issueCredential(scope: McpCredentialScope): string;
+  /** Updates the daemon-side scope bound to an existing token (e.g. once agentId/storageDir is known). */
+  bindCredential(token: string, scope: McpCredentialScope): boolean;
+  /** Revokes credentials bound to `agentId` (`"session"` on close, `"all"` on archive). */
+  revokeAgent(agentId: string, mode?: "session" | "all"): void;
   close(): Promise<void>;
 }
 
+interface StoredCredential {
+  readonly hash: string;
+  readonly agentId: string | null;
+  readonly cwd: string | null;
+  readonly storageDir: string | null;
+  readonly kind: McpCredentialKind;
+  readonly createdAt: number;
+}
+
 /**
- * Stable per-user directory for the MCP discovery file and stdio shim so
- * resumed sessions survive Paseo daemon restarts and plugin revision updates.
+ * Stable per-user directory for the MCP discovery file, hashed credential grants,
+ * and stdio shim so resumed sessions survive Paseo daemon restarts and plugin reloads.
  */
 function stableRuntimeDir(): string {
   const paseoDir = path.join(os.homedir(), ".paseo");
@@ -28,23 +57,88 @@ function stableRuntimeDir(): string {
   return os.tmpdir();
 }
 
-function writeDiscoveryFile(url: string, token: string): string | null {
+function hashToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+function normalizeOptionalPath(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : path.resolve(trimmed);
+}
+
+function normalizeOptionalId(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+function writeDiscoveryFile(dir: string | null, url: string): string | null {
+  if (dir === null) return null;
   try {
-    const dir = stableRuntimeDir();
     mkdirSync(dir, { recursive: true });
     const file = path.join(dir, "genui-mcp.json");
-    writeFileSync(file, JSON.stringify({ url, token, pid: process.pid }), { encoding: "utf8", mode: 0o600 });
+    // Discovery file intentionally stores ONLY the live URL and PID — never any bearer token.
+    writeFileSync(file, JSON.stringify({ url, pid: process.pid }), { encoding: "utf8", mode: 0o600 });
     return file;
   } catch {
     return null;
   }
 }
 
-function syncStableStdioScript(): string | null {
+function grantsFilePath(dir: string | null): string | null {
+  return dir === null ? null : path.join(dir, "genui-mcp-grants.json");
+}
+
+function loadPersistedGrants(file: string | null): Map<string, StoredCredential> {
+  const map = new Map<string, StoredCredential>();
+  if (file === null || !existsSync(file)) return map;
+  try {
+    const raw = readFileSync(file, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return map;
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.hash !== "string" || !/^[a-f0-9]{64}$/.test(rec.hash)) continue;
+      const kind: McpCredentialKind = rec.kind === "session" ? "session" : "agent";
+      const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now();
+      map.set(rec.hash, {
+        hash: rec.hash,
+        agentId: normalizeOptionalId(typeof rec.agentId === "string" ? rec.agentId : null),
+        cwd: normalizeOptionalPath(typeof rec.cwd === "string" ? rec.cwd : null),
+        storageDir: normalizeOptionalPath(typeof rec.storageDir === "string" ? rec.storageDir : null),
+        kind,
+        createdAt,
+      });
+    }
+    while (map.size > MAX_CREDENTIALS) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  } catch {
+    // Ignore unreadable or malformed grants file
+  }
+  return map;
+}
+
+function persistGrants(file: string | null, credentials: ReadonlyMap<string, StoredCredential>): void {
+  if (file === null) return;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    // Persists ONLY SHA-256 digests and daemon-assigned scopes — never raw tokens.
+    writeFileSync(file, JSON.stringify([...credentials.values()]), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort persistence across daemon restarts
+  }
+}
+
+function syncStableStdioScript(dir: string | null): string | null {
   const source = packagePath("server", "mcp-stdio.mjs");
   if (!existsSync(source)) return null;
+  if (dir === null) return source;
   try {
-    const dir = stableRuntimeDir();
     mkdirSync(dir, { recursive: true });
     const target = path.join(dir, "genui-mcp-stdio.mjs");
     copyFileSync(source, target);
@@ -72,19 +166,21 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
+function authenticateRequest(
+  req: IncomingMessage,
+  credentials: ReadonlyMap<string, StoredCredential>,
+): StoredCredential | null {
   const header = req.headers.authorization;
-  if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
-  const actual = Buffer.from(header.slice("Bearer ".length), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (actual.length !== expected.length) return false;
-  return timingSafeEqual(actual, expected);
-}
-
-function singleHeader(req: IncomingMessage, name: string): string | null {
-  const value = req.headers[name];
-  if (typeof value === "string" && value.trim() !== "") return value.trim();
-  return null;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) return null;
+  const rawToken = header.slice("Bearer ".length).trim();
+  if (rawToken === "") return null;
+  const digest = hashToken(rawToken);
+  const found = credentials.get(digest);
+  if (!found) return null;
+  const actual = Buffer.from(digest, "utf8");
+  const expected = Buffer.from(found.hash, "utf8");
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  return found;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -97,11 +193,69 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 /**
- * Starts a localhost-only MCP JSON-RPC HTTP server on an ephemeral port,
- * protected by a per-process random bearer token.
+ * Starts a localhost-only MCP JSON-RPC HTTP server on an ephemeral port.
+ * Each agent/session receives a unique random bearer token bound on the daemon
+ * to its assigned workspace (`cwd`) and thread storage (`storageDir`). Caller-
+ * supplied scope headers are never trusted.
  */
-export async function startMcpBridge(deps: McpDeps): Promise<McpBridgeHandle> {
-  const token = randomBytes(24).toString("hex");
+export async function startMcpBridge(
+  deps: McpDeps,
+  options: StartMcpBridgeOptions = {},
+): Promise<McpBridgeHandle> {
+  const runtimeDir = options.runtimeDir === undefined ? stableRuntimeDir() : options.runtimeDir;
+  const grantsFile = grantsFilePath(runtimeDir);
+  const credentials = loadPersistedGrants(grantsFile);
+
+  const issueCredential = (scope: McpCredentialScope): string => {
+    const token = randomBytes(24).toString("hex");
+    const hash = hashToken(token);
+    credentials.set(hash, {
+      hash,
+      agentId: normalizeOptionalId(scope.agentId),
+      cwd: normalizeOptionalPath(scope.cwd),
+      storageDir: normalizeOptionalPath(scope.storageDir),
+      kind: scope.kind ?? "agent",
+      createdAt: Date.now(),
+    });
+    while (credentials.size > MAX_CREDENTIALS) {
+      const oldest = credentials.keys().next().value;
+      if (oldest === undefined) break;
+      credentials.delete(oldest);
+    }
+    persistGrants(grantsFile, credentials);
+    return token;
+  };
+
+  const bindCredential = (token: string, scope: McpCredentialScope): boolean => {
+    const hash = hashToken(token);
+    const existing = credentials.get(hash);
+    if (!existing) return false;
+    credentials.set(hash, {
+      hash,
+      agentId: normalizeOptionalId(scope.agentId) ?? existing.agentId,
+      cwd: normalizeOptionalPath(scope.cwd) ?? existing.cwd,
+      storageDir: normalizeOptionalPath(scope.storageDir) ?? existing.storageDir,
+      kind: scope.kind ?? existing.kind,
+      createdAt: existing.createdAt,
+    });
+    persistGrants(grantsFile, credentials);
+    return true;
+  };
+
+  const revokeAgent = (agentId: string, mode: "session" | "all" = "all"): void => {
+    const normalized = normalizeOptionalId(agentId);
+    if (normalized === null) return;
+    let changed = false;
+    for (const [hash, entry] of credentials.entries()) {
+      if (entry.agentId !== normalized) continue;
+      if (mode === "session" && entry.kind !== "session") continue;
+      credentials.delete(hash);
+      changed = true;
+    }
+    if (changed) {
+      persistGrants(grantsFile, credentials);
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
     if (req.url !== "/mcp") {
@@ -109,7 +263,8 @@ export async function startMcpBridge(deps: McpDeps): Promise<McpBridgeHandle> {
       return;
     }
 
-    if (!isAuthorized(req, token)) {
+    const bound = authenticateRequest(req, credentials);
+    if (!bound) {
       sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
@@ -148,9 +303,10 @@ export async function startMcpBridge(deps: McpDeps): Promise<McpBridgeHandle> {
       return;
     }
 
+    // Scope always comes from the daemon-side credential binding, never from request headers.
     const ctx: McpRequestContext = {
-      cwd: singleHeader(req, "x-genui-cwd"),
-      storageDir: singleHeader(req, "x-genui-storage"),
+      cwd: bound.cwd,
+      storageDir: bound.storageDir,
     };
 
     if (Array.isArray(parsed)) {
@@ -185,14 +341,16 @@ export async function startMcpBridge(deps: McpDeps): Promise<McpBridgeHandle> {
 
   const address = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${address.port}/mcp`;
-  const discoveryFile = writeDiscoveryFile(url, token);
-  const stableStdioScript = syncStableStdioScript();
+  const discoveryFile = writeDiscoveryFile(runtimeDir, url);
+  const stableStdioScript = syncStableStdioScript(runtimeDir);
 
   return {
     url,
-    token,
     discoveryFile,
     stableStdioScript,
+    issueCredential,
+    bindCredential,
+    revokeAgent,
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -276,21 +434,21 @@ export function resolveNodeExecutable(): string | null {
 }
 
 /**
- * Builds the canonical Paseo `McpServerConfig` for an agent session.
+ * Builds the canonical Paseo `McpServerConfig` for an agent session using a
+ * daemon-issued per-agent credential bound to that agent's workspace and storage.
  * Prefers `stdio` with a resolved `node` executable (universal across Pi
  * pi-mcp-adapter lazy loading, OpenCode, Claude Code, and Codex) and falls back
  * to `http` if `node` or the bridge script is unavailable.
  */
-export function buildMcpServerConfig(bridge: McpBridgeHandle, cwd?: string): McpServerConfig {
+export function buildMcpServerConfig(bridge: McpBridgeHandle, token: string): McpServerConfig {
   const stdioScript = bridge.stableStdioScript ?? packagePath("server", "mcp-stdio.mjs");
   const nodeBin = resolveNodeExecutable();
   if (nodeBin !== null && existsSync(stdioScript)) {
     const env: Record<string, string> = {
       GENUI_MCP_URL: bridge.url,
-      GENUI_MCP_TOKEN: bridge.token,
+      GENUI_MCP_TOKEN: token,
     };
     if (bridge.discoveryFile) env.GENUI_MCP_DISCOVERY_FILE = bridge.discoveryFile;
-    if (cwd) env.GENUI_AGENT_CWD = cwd;
     return {
       type: "stdio",
       command: nodeBin,
@@ -304,8 +462,7 @@ export function buildMcpServerConfig(bridge: McpBridgeHandle, cwd?: string): Mcp
     type: "http",
     url: bridge.url,
     headers: {
-      Authorization: `Bearer ${bridge.token}`,
-      ...(cwd ? { "X-Genui-Cwd": cwd } : {}),
+      Authorization: `Bearer ${token}`,
     },
     alwaysLoad: false,
   };

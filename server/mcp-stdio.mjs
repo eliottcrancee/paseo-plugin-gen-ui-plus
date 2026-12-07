@@ -2,51 +2,47 @@
 // Zero-dependency stdio MCP bridge for paseo-plugin-genui.
 // Reads newline-delimited JSON-RPC 2.0 messages from stdin, forwards them to
 // the Paseo plugin's localhost MCP bridge, and writes responses to stdout.
-// Reads the live bridge URL/token from GENUI_MCP_DISCOVERY_FILE so resumed
-// sessions keep working seamlessly across Paseo daemon restarts and plugin reloads.
+// Authenticates with the per-agent/session bearer token injected by the daemon
+// (whose workspace and storage roots are bound server-side) and reads only the
+// live bridge URL from GENUI_MCP_DISCOVERY_FILE across daemon restarts/reloads.
 
 import { readFileSync } from "node:fs";
 import readline from "node:readline";
 
 const discoveryFile = process.env.GENUI_MCP_DISCOVERY_FILE || "";
+const sessionUrl = process.env.GENUI_MCP_SESSION_URL || "";
+const sessionToken = process.env.GENUI_MCP_SESSION_TOKEN || "";
 const fallbackUrl = process.env.GENUI_MCP_URL || "";
 const fallbackToken = process.env.GENUI_MCP_TOKEN || "";
-const cwd = process.env.GENUI_AGENT_CWD || "";
-const storage = process.env.PASEO_THREAD_STORAGE || process.env.BB_THREAD_STORAGE || "";
 
-function readEndpoint() {
+const token = sessionToken || fallbackToken;
+
+function readBridgeUrl() {
   if (discoveryFile) {
     try {
       const raw = readFileSync(discoveryFile, "utf8");
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.url === "string" && typeof parsed.token === "string") {
-        return { url: parsed.url, token: parsed.token };
+      if (parsed && typeof parsed.url === "string" && parsed.url.trim() !== "") {
+        return parsed.url.trim();
       }
     } catch {
-      // Fall back to env vars if discovery file is unavailable
+      // Fall back to env URL if discovery file is unavailable
     }
   }
-  if (fallbackUrl && fallbackToken) {
-    return { url: fallbackUrl, token: fallbackToken };
-  }
-  return null;
+  return sessionUrl || fallbackUrl || null;
 }
 
 function writeResponse(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-async function postToBridge(endpoint, msg) {
-  const headers = {
-    "content-type": "application/json",
-    authorization: `Bearer ${endpoint.token}`,
-  };
-  if (cwd) headers["x-genui-cwd"] = cwd;
-  if (storage) headers["x-genui-storage"] = storage;
-
-  return fetch(endpoint.url, {
+async function postToBridge(url, msg) {
+  return fetch(url, {
     method: "POST",
-    headers,
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify(msg),
   });
 }
@@ -67,8 +63,8 @@ async function handleLine(line) {
     return;
   }
 
-  const endpoint = readEndpoint();
-  if (!endpoint) {
+  const url = readBridgeUrl();
+  if (!url || !token) {
     if (msg && msg.id !== undefined) {
       writeResponse({
         jsonrpc: "2.0",
@@ -80,27 +76,18 @@ async function handleLine(line) {
   }
 
   try {
-    let res = await postToBridge(endpoint, msg);
-
-    // If the plugin reloaded with a new token/port, re-read discovery file and retry once.
-    if (res.status === 401 && discoveryFile) {
-      const refreshed = readEndpoint();
-      if (refreshed && (refreshed.url !== endpoint.url || refreshed.token !== endpoint.token)) {
-        res = await postToBridge(refreshed, msg);
-      }
-    }
-
+    const res = await postToBridge(url, msg);
     if (res.status === 202 || res.status === 204) return;
     const text = await res.text();
     if (!text.trim()) return;
     process.stdout.write(`${text.trim()}\n`);
   } catch (err) {
-    // Retry once with refreshed discovery file in case the bridge restarted on a new port.
+    // Retry once with refreshed discovery URL in case the bridge restarted on a new port.
     if (discoveryFile) {
-      const refreshed = readEndpoint();
-      if (refreshed && (refreshed.url !== endpoint.url || refreshed.token !== endpoint.token)) {
+      const refreshedUrl = readBridgeUrl();
+      if (refreshedUrl && refreshedUrl !== url) {
         try {
-          const res = await postToBridge(refreshed, msg);
+          const res = await postToBridge(refreshedUrl, msg);
           if (res.status === 202 || res.status === 204) return;
           const text = await res.text();
           if (text.trim()) process.stdout.write(`${text.trim()}\n`);
