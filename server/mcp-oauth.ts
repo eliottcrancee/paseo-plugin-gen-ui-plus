@@ -154,6 +154,7 @@ async function safeOAuthFetch(
   init: RequestInit,
   allowLoopbackHttp: boolean,
   timeoutMs = FETCH_TIMEOUT_MS,
+  allowRedirects = true,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -167,6 +168,9 @@ async function safeOAuthFetch(
         signal: controller.signal,
       });
       if (res.status >= 300 && res.status < 400) {
+        if (!allowRedirects) {
+          throw new Error(`Refused redirect (${res.status}) from OAuth endpoint.`);
+        }
         const location = res.headers.get("location");
         if (!location) return res;
         currentUrl = new URL(location, validated).toString();
@@ -403,6 +407,7 @@ async function registerDynamicClient(
     },
     allowLoopback,
     FETCH_TIMEOUT_MS,
+    false,
   );
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
@@ -441,6 +446,7 @@ async function exchangeToken(params: {
     },
     params.allowLoopback,
     FETCH_TIMEOUT_MS,
+    false,
   );
   const text = await res.text();
   if (!res.ok) {

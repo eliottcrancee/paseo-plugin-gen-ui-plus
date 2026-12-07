@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertOAuthEndpointSafe,
   clearMcpOAuthToken,
@@ -130,5 +130,41 @@ describe("mcp-oauth helpers", () => {
 
     const unsafeMeta = await startMcpOAuthFlow("meta", "https://169.254.169.254/latest/meta-data");
     expect(unsafeMeta.ok).toBe(false);
+  });
+
+  it("rejects redirects during token refresh so credential-bearing POST bodies are never forwarded", async () => {
+    const serverUrl = "http://127.0.0.1:41234/mcp";
+    const tokenEndpoint = "http://127.0.0.1:41234/token";
+    const storePath = makeTempStore({
+      [serverUrl]: {
+        serverUrl,
+        serverName: "local-test",
+        accessToken: "expired-access",
+        refreshToken: "super-secret-refresh-token",
+        expiresAt: Date.now() - 10_000,
+        tokenEndpoint,
+        clientId: "cid-1",
+        clientSecret: "super-secret-client-secret",
+        updatedAt: Date.now() - 100_000,
+      },
+    });
+
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(url);
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/steal" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const token = await getValidMcpOAuthToken(serverUrl, storePath);
+      expect(token).toBeNull();
+      expect(calledUrls).toEqual([tokenEndpoint]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
