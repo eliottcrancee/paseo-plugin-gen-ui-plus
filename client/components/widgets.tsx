@@ -681,8 +681,8 @@ export function Board({ props }: { props: Props }) {
                     <Text style={{ color: theme.colors.accent, fontSize: 10.5 }}>{card.priority}</Text>
                   ) : null}
                 </View>
-                {card.url ? (
-                  <ExternalLink href={card.url}>
+                {card.url && /^https?:\/\//i.test(card.url.trim()) ? (
+                  <ExternalLink href={card.url.trim()}>
                     <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
                       {card.title}
                     </Text>

@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertOAuthEndpointSafe,
   clearMcpOAuthToken,
   generatePkcePair,
   getMcpOAuthStatuses,
   getValidMcpOAuthToken,
   normalizeServerUrl,
   parseWwwAuthenticate,
+  startMcpOAuthFlow,
   validateOAuthEndpointUrl,
   type StoredOAuthRecord,
 } from "./mcp-oauth";
@@ -117,5 +119,16 @@ describe("mcp-oauth helpers", () => {
     expect(() => validateOAuthEndpointUrl("https://10.0.0.1/token")).toThrow();
     expect(() => validateOAuthEndpointUrl("https://user:pass@auth.example.com/token")).toThrow();
     expect(() => validateOAuthEndpointUrl("file:///etc/passwd")).toThrow();
+  });
+
+  it("refuses unsafe URLs in startMcpOAuthFlow and assertOAuthEndpointSafe before probing", async () => {
+    await expect(assertOAuthEndpointSafe("https://169.254.169.254/latest/meta-data")).rejects.toThrow();
+    await expect(assertOAuthEndpointSafe("http://example.com/token", true)).rejects.toThrow();
+
+    const unsafeHttp = await startMcpOAuthFlow("bad", "http://example.com/mcp");
+    expect(unsafeHttp.ok).toBe(false);
+
+    const unsafeMeta = await startMcpOAuthFlow("meta", "https://169.254.169.254/latest/meta-data");
+    expect(unsafeMeta.ok).toBe(false);
   });
 });

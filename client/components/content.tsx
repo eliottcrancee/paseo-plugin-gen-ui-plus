@@ -434,10 +434,12 @@ export function File({ props }: { props: Props }) {
   // Paseo renders chat file links as `<a style="display: contents">`. Plugins such as
   // wiki-viewer catch clicks on those and replay the click when they decline, so the
   // anchor's own handler is the fallback that opens a Paseo file tab.
+  // Never emit a URI scheme (e.g. `javascript:`, `data:`) in `href`.
+  const safeHref = /^[a-z][a-z0-9+.-]*:/i.test(label.trim()) ? "#" : label;
   return React.createElement(
     "a",
     {
-      href: label,
+      href: safeHref,
       style: { display: "contents" },
       onClick: (event: { preventDefault(): void }) => {
         event.preventDefault();

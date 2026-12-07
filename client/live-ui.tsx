@@ -124,9 +124,13 @@ export function LiveUi({
           setAnswer(action.text);
           writeStorage(answerKey, action.text);
           return;
-        case "openUrl":
-          await openExternalUrl(action.url);
+        case "openUrl": {
+          const trimmedUrl = action.url.trim();
+          if (/^(?:https?:\/\/|mailto:)/i.test(trimmedUrl)) {
+            await openExternalUrl(trimmedUrl);
+          }
           return;
+        }
         case "copy":
           await copyText(action.text);
           toast.show("Copied", { variant: "success" });

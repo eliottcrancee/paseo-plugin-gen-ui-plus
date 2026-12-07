@@ -544,8 +544,8 @@ export function Pipeline({ props }: { props: Props }) {
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
                   <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color }} />
-                  {job.url ? (
-                    <ExternalLink href={job.url}>
+                  {job.url && /^https?:\/\//i.test(job.url.trim()) ? (
+                    <ExternalLink href={job.url.trim()}>
                       <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{job.name}</Text>
                     </ExternalLink>
                   ) : (

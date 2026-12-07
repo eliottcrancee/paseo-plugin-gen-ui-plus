@@ -170,9 +170,9 @@ async function fetchJson<T>(url: string): Promise<T | null> {
 }
 
 async function isAncestorOfHead(root: string, sha: string): Promise<boolean> {
-  if (!existsSync(join(root, ".git"))) return false;
+  if (!/^[0-9a-f]{7,40}$/i.test(sha) || !existsSync(join(root, ".git"))) return false;
   try {
-    await execFileAsync("git", ["-C", root, "merge-base", "--is-ancestor", sha, "HEAD"], { timeout: 3_000 });
+    await execFileAsync("git", ["-C", root, "merge-base", "--is-ancestor", "--", sha, "HEAD"], { timeout: 3_000 });
     return true;
   } catch {
     return false;
@@ -201,7 +201,8 @@ export async function checkPluginUpdate(force = false): Promise<PluginUpdateInfo
       ),
     ]);
 
-    const latestSha = typeof commitData?.sha === "string" ? commitData.sha : null;
+    const rawLatestSha = typeof commitData?.sha === "string" ? commitData.sha.trim() : null;
+    const latestSha = rawLatestSha && /^[0-9a-f]{7,40}$/i.test(rawLatestSha) ? rawLatestSha : null;
     const latestCommitMessage =
       typeof commitData?.commit?.message === "string"
         ? commitData.commit.message.split("\n")[0]!.trim()

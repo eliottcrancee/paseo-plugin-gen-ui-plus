@@ -26,6 +26,7 @@ interface RawMcpTool {
 }
 
 const INSPECT_TIMEOUT_MS = 10_000;
+const MAX_INSPECT_BYTES = 2 * 1024 * 1024;
 
 export function estimateMcpToolsTokens(rawTools: readonly RawMcpTool[]): {
   toolCount: number;
@@ -98,6 +99,9 @@ async function postMcpRpc(
     signal,
   });
   const text = await res.text();
+  if (text.length > MAX_INSPECT_BYTES) {
+    return { ok: false, error: `MCP response exceeded ${MAX_INSPECT_BYTES}-byte limit.` };
+  }
   if (res.status === 401 || res.status === 403) {
     return { ok: false, error: `Authentication required (${res.status}). Sign in or check your Authorization header.` };
   }
@@ -115,6 +119,14 @@ async function postMcpRpc(
 async function inspectHttpMcpServer(
   config: Extract<McpServerConfig, { type: "http" | "sse" }>,
 ): Promise<McpInspectResult> {
+  try {
+    const parsed = new URL(config.url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { ok: false, error: `Unsupported MCP server URL protocol "${parsed.protocol}".` };
+    }
+  } catch {
+    return { ok: false, error: `Invalid MCP server URL: "${config.url}".` };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), INSPECT_TIMEOUT_MS);
 
@@ -241,6 +253,10 @@ async function inspectStdioMcpServer(
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBuf += chunk.toString("utf8");
+      if (stdoutBuf.length > MAX_INSPECT_BYTES) {
+        finish({ ok: false, error: `MCP stdio output exceeded ${MAX_INSPECT_BYTES}-byte limit.` });
+        return;
+      }
       let idx = stdoutBuf.indexOf("\n");
       while (idx !== -1) {
         const line = stdoutBuf.slice(0, idx).trim();

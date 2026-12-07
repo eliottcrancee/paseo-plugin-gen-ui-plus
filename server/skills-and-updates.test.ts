@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   saveLocalSkill,
   searchSkillsForMcp,
   toggleLocalSkillMode,
+  validateGitBranch,
 } from "./skills";
 
 const tempDirs: string[] = [];
@@ -37,6 +38,14 @@ describe("skills management & plugin update helpers", () => {
     expect(normalizeGitRepoUrl("https://github.com/org/skills")).toBe("https://github.com/org/skills");
     expect(normalizeGitRepoUrl("git@github.com:org/skills.git")).toBe("git@github.com:org/skills.git");
     expect(normalizeGitRepoUrl("not a url")).toBeNull();
+    expect(normalizeGitRepoUrl("http://example.com/org/skills")).toBeNull();
+    expect(normalizeGitRepoUrl("--upload-pack=evil")).toBeNull();
+
+    expect(validateGitBranch("main")).toBe("main");
+    expect(validateGitBranch("release/v1.2")).toBe("release/v1.2");
+    expect(validateGitBranch("--upload-pack=evil")).toBeNull();
+    expect(validateGitBranch("../evil")).toBeNull();
+    expect(validateGitBranch("main;id")).toBeNull();
   });
 
   it("formats and parses SKILL.md round-trip and sanitizes slugs", () => {
@@ -77,6 +86,37 @@ describe("skills management & plugin update helpers", () => {
     const delOk = deleteLocalSkill(skillFile, [root]);
     expect(delOk.ok).toBe(true);
     expect(existsSync(skillDir)).toBe(false);
+  });
+
+  it("refuses root-level SKILL.md deletion/toggling and symlink escapes on write", async () => {
+    const root = mkdtempSync(join(tmpdir(), "genui-skills-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "genui-skills-outside-"));
+    tempDirs.push(root, outside);
+
+    const rootSkill = join(root, "SKILL.md");
+    writeFileSync(rootSkill, "---\nname: root\n---\nDo not delete root", "utf8");
+
+    // Passing <root>/SKILL.md must NOT delete or overwrite the skills root itself.
+    expect(deleteLocalSkill(rootSkill, [root]).ok).toBe(false);
+    expect(existsSync(root)).toBe(true);
+    expect((await saveLocalSkill({ existingPath: rootSkill, raw: "overwrite" }, [root])).ok).toBe(false);
+
+    // Symlinked directory escaping root must be refused on save.
+    const outsideTarget = join(outside, "victim.txt");
+    writeFileSync(outsideTarget, "original", "utf8");
+    const linkDir = join(root, "escaped-dir");
+    symlinkSync(outside, linkDir, "dir");
+    const escapedSave = await saveLocalSkill({ existingPath: join(linkDir, "SKILL.md"), raw: "pwned" }, [root]);
+    expect(escapedSave.ok).toBe(false);
+
+    // Symlinked SKILL.md pointing outside root must also be refused on save.
+    const realSubdir = join(root, "real-skill");
+    mkdirSync(realSubdir, { recursive: true });
+    const symlinkSkill = join(realSubdir, "SKILL.md");
+    symlinkSync(outsideTarget, symlinkSkill, "file");
+    const escapedFileSave = await saveLocalSkill({ existingPath: symlinkSkill, raw: "pwned" }, [root]);
+    expect(escapedFileSave.ok).toBe(false);
+    expect(readFileSync(outsideTarget, "utf8")).toBe("original");
   });
 
   it("searches and reads lazy MCP skills without loading eager ones by default", async () => {

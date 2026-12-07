@@ -1,4 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
@@ -117,36 +118,102 @@ export function validateOAuthEndpointUrl(rawUrl: string, allowLoopbackHttp = fal
   return parsed;
 }
 
-async function probeMcpServer(serverUrl: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<{
-  status: number;
-  wwwAuthenticate: string | null;
-}> {
+const MAX_OAUTH_REDIRECTS = 5;
+
+function statesMatch(actual: string | null, expected: string): boolean {
+  if (typeof actual !== "string") return false;
+  const a = Buffer.from(actual, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Validates `rawUrl` synchronously and also resolves non-loopback hostnames via DNS
+ * to ensure every resolved IP address is on the public internet (preventing DNS-based SSRF).
+ */
+export async function assertOAuthEndpointSafe(rawUrl: string, allowLoopbackHttp = false): Promise<URL> {
+  const parsed = validateOAuthEndpointUrl(rawUrl, allowLoopbackHttp);
+  const host = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+    ? parsed.hostname.slice(1, -1)
+    : parsed.hostname;
+  if (!isLoopbackHost(host) && isIP(host) === 0) {
+    const resolved = await dnsLookup(host, { all: true, verbatim: true });
+    if (resolved.length === 0 || resolved.some((entry) => !isPublicAddress(entry.address))) {
+      throw new Error(`Refused OAuth endpoint resolving to non-public address for "${host}".`);
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Executes an OAuth HTTP request with DNS public-address checks and manual redirect
+ * handling so every redirect hop is re-validated against SSRF and scheme downgrade.
+ */
+async function safeOAuthFetch(
+  rawUrl: string,
+  init: RequestInit,
+  allowLoopbackHttp: boolean,
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(serverUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "paseo-gen-ui-plus", version: PLUGIN_VERSION },
+    let currentUrl = rawUrl;
+    for (let hop = 0; hop <= MAX_OAUTH_REDIRECTS; hop += 1) {
+      const validated = await assertOAuthEndpointSafe(currentUrl, allowLoopbackHttp);
+      const res = await fetch(validated.toString(), {
+        ...init,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location) return res;
+        currentUrl = new URL(location, validated).toString();
+        continue;
+      }
+      return res;
+    }
+    throw new Error("Too many redirects during OAuth request.");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeMcpServer(
+  serverUrl: string,
+  allowLoopback: boolean,
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<{
+  status: number;
+  wwwAuthenticate: string | null;
+}> {
+  try {
+    const res = await safeOAuthFetch(
+      serverUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
         },
-      }),
-      signal: controller.signal,
-    });
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "paseo-gen-ui-plus", version: PLUGIN_VERSION },
+          },
+        }),
+      },
+      allowLoopback,
+      timeoutMs,
+    );
     return { status: res.status, wwwAuthenticate: res.headers.get("www-authenticate") };
   } catch {
     return { status: 0, wwwAuthenticate: null };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -227,18 +294,18 @@ function writeStore(records: Record<string, StoredOAuthRecord>, storePath = DEFA
   renameSync(tmpPath, storePath);
 }
 
-async function fetchJsonWithTimeout<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data?: T }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  allowLoopback: boolean,
+  init?: RequestInit,
+): Promise<{ ok: boolean; status: number; data?: T }> {
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const res = await safeOAuthFetch(url, init ?? {}, allowLoopback, FETCH_TIMEOUT_MS);
     if (!res.ok) return { ok: false, status: res.status };
     const data = (await res.json()) as T;
     return { ok: true, status: res.status, data };
   } catch {
     return { ok: false, status: 0 };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -263,7 +330,7 @@ async function discoverProtectedResource(
   candidates.push(`${parsed.origin}/.well-known/oauth-protected-resource`);
 
   for (const candidate of candidates) {
-    const res = await fetchJsonWithTimeout<ProtectedResourceMetadata>(candidate, {
+    const res = await fetchJsonWithTimeout<ProtectedResourceMetadata>(candidate, allowLoopback, {
       headers: { Accept: "application/json" },
     });
     if (res.ok && res.data && typeof res.data === "object") {
@@ -286,7 +353,7 @@ async function discoverAuthServer(authServerUrl: string, allowLoopback = false):
   candidates.push(`${parsed.origin}/.well-known/openid-configuration`);
 
   for (const candidate of candidates) {
-    const res = await fetchJsonWithTimeout<Partial<AuthServerMetadata>>(candidate, {
+    const res = await fetchJsonWithTimeout<Partial<AuthServerMetadata>>(candidate, allowLoopback, {
       headers: { Accept: "application/json" },
     });
     if (res.ok && res.data?.authorization_endpoint && res.data?.token_endpoint) {
@@ -316,11 +383,11 @@ async function discoverAuthServer(authServerUrl: string, allowLoopback = false):
 async function registerDynamicClient(
   registrationEndpoint: string,
   redirectUri: string,
+  allowLoopback: boolean,
 ): Promise<{ clientId: string; clientSecret?: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(registrationEndpoint, {
+  const res = await safeOAuthFetch(
+    registrationEndpoint,
+    {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -333,28 +400,28 @@ async function registerDynamicClient(
         response_types: ["code"],
         token_endpoint_auth_method: "none",
       }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(`Dynamic client registration failed (${res.status}): ${detail.slice(0, 200)}`);
-    }
-    const body = (await res.json()) as { client_id?: string; client_secret?: string };
-    if (!body.client_id) {
-      throw new Error("Dynamic client registration did not return a client_id.");
-    }
-    return {
-      clientId: body.client_id,
-      ...(body.client_secret ? { clientSecret: body.client_secret } : {}),
-    };
-  } finally {
-    clearTimeout(timer);
+    },
+    allowLoopback,
+    FETCH_TIMEOUT_MS,
+  );
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Dynamic client registration failed (${res.status}): ${detail.slice(0, 200)}`);
   }
+  const body = (await res.json()) as { client_id?: string; client_secret?: string };
+  if (!body.client_id) {
+    throw new Error("Dynamic client registration did not return a client_id.");
+  }
+  return {
+    clientId: body.client_id,
+    ...(body.client_secret ? { clientSecret: body.client_secret } : {}),
+  };
 }
 
 async function exchangeToken(params: {
   tokenEndpoint: string;
   body: URLSearchParams;
+  allowLoopback: boolean;
 }): Promise<{
   accessToken: string;
   refreshToken?: string;
@@ -362,46 +429,44 @@ async function exchangeToken(params: {
   scope?: string;
   expiresAt?: number;
 }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(params.tokenEndpoint, {
+  const res = await safeOAuthFetch(
+    params.tokenEndpoint,
+    {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
       },
       body: params.body.toString(),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`Token request failed (${res.status}): ${text.slice(0, 240)}`);
-    }
-    const json = JSON.parse(text) as {
-      access_token?: string;
-      refresh_token?: string;
-      token_type?: string;
-      scope?: string;
-      expires_in?: number;
-    };
-    if (!json.access_token) {
-      throw new Error("Token response did not contain access_token.");
-    }
-    const expiresAt =
-      typeof json.expires_in === "number" && Number.isFinite(json.expires_in) && json.expires_in > 0
-        ? Date.now() + json.expires_in * 1000
-        : undefined;
-    return {
-      accessToken: json.access_token,
-      ...(json.refresh_token ? { refreshToken: json.refresh_token } : {}),
-      ...(json.token_type ? { tokenType: json.token_type } : {}),
-      ...(json.scope ? { scope: json.scope } : {}),
-      ...(expiresAt ? { expiresAt } : {}),
-    };
-  } finally {
-    clearTimeout(timer);
+    },
+    params.allowLoopback,
+    FETCH_TIMEOUT_MS,
+  );
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Token request failed (${res.status}): ${text.slice(0, 240)}`);
   }
+  const json = JSON.parse(text) as {
+    access_token?: string;
+    refresh_token?: string;
+    token_type?: string;
+    scope?: string;
+    expires_in?: number;
+  };
+  if (!json.access_token) {
+    throw new Error("Token response did not contain access_token.");
+  }
+  const expiresAt =
+    typeof json.expires_in === "number" && Number.isFinite(json.expires_in) && json.expires_in > 0
+      ? Date.now() + json.expires_in * 1000
+      : undefined;
+  return {
+    accessToken: json.access_token,
+    ...(json.refresh_token ? { refreshToken: json.refresh_token } : {}),
+    ...(json.token_type ? { tokenType: json.token_type } : {}),
+    ...(json.scope ? { scope: json.scope } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
 }
 
 function escapeHtml(text: string): string {
@@ -465,7 +530,8 @@ async function finishPendingFlow(
   if (flow.clientSecret) body.set("client_secret", flow.clientSecret);
   if (flow.resource) body.set("resource", flow.resource);
 
-  const tokens = await exchangeToken({ tokenEndpoint: flow.tokenEndpoint, body });
+  const allowLoopback = isLoopbackHost(new URL(key).hostname);
+  const tokens = await exchangeToken({ tokenEndpoint: flow.tokenEndpoint, body, allowLoopback });
   const records = readStore(storePath);
   records[key] = {
     serverUrl: key,
@@ -504,11 +570,15 @@ export async function startMcpOAuthFlow(
     };
   }
   const serverUrl = normalizeServerUrl(rawUrl);
+  let parsedServerUrl: URL;
   try {
-    new URL(serverUrl);
-  } catch {
-    return { ok: false, error: `Invalid server URL: "${rawUrl}"` };
+    const candidate = new URL(serverUrl);
+    const allowLoopback = candidate.protocol === "http:" && isLoopbackHost(candidate.hostname);
+    parsedServerUrl = validateOAuthEndpointUrl(serverUrl, allowLoopback);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : `Invalid server URL: "${rawUrl}"` };
   }
+  const allowLoopback = parsedServerUrl.protocol === "http:" && isLoopbackHost(parsedServerUrl.hostname);
 
   closePendingFlow(serverUrl);
   lastErrorByUrl.delete(serverUrl);
@@ -517,7 +587,7 @@ export async function startMcpOAuthFlow(
     // Step 1: Probe MCP server — detect public (no-auth) servers and inspect WWW-Authenticate hints (RFC 9728).
     let resourceMetadataHint: string | undefined;
     let scopeHint: string | undefined;
-    const probe = await probeMcpServer(serverUrl, FETCH_TIMEOUT_MS);
+    const probe = await probeMcpServer(serverUrl, allowLoopback, FETCH_TIMEOUT_MS);
     if (probe.status >= 200 && probe.status < 300) {
       publicProbeCache.set(serverUrl, { isPublic: true, checkedAt: Date.now() });
       return { ok: true, noAuthRequired: true };
@@ -530,8 +600,6 @@ export async function startMcpOAuthFlow(
     }
 
     // Step 2: Discover Protected Resource & Authorization Server metadata.
-    const parsedServerUrl = new URL(serverUrl);
-    const allowLoopback = parsedServerUrl.protocol === "http:" && isLoopbackHost(parsedServerUrl.hostname);
     const { metadata: prm } = await discoverProtectedResource(serverUrl, resourceMetadataHint);
     const authServerUrl = prm?.authorization_servers?.[0] ?? parsedServerUrl.origin;
     const asm = await discoverAuthServer(authServerUrl, allowLoopback);
@@ -554,8 +622,14 @@ export async function startMcpOAuthFlow(
 
     let flowRef: PendingFlow | null = null;
     const callbackServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-      const host = req.headers.host ?? "127.0.0.1";
-      const reqUrl = new URL(req.url ?? "/", `http://${host}`);
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        res.statusCode = 400;
+        res.end("Bad request");
+        return;
+      }
       if (reqUrl.pathname !== callbackPath) {
         res.statusCode = 404;
         res.end("Not found");
@@ -567,7 +641,7 @@ export async function startMcpOAuthFlow(
       const errorDesc = reqUrl.searchParams.get("error_description");
       const code = reqUrl.searchParams.get("code");
 
-      if (!flowRef || returnedState !== flowRef.state) {
+      if (!flowRef || !statesMatch(returnedState, flowRef.state)) {
         res.statusCode = 400;
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(renderCallbackPage(false, "Invalid OAuth state", "Please restart sign-in from Paseo."));
@@ -660,7 +734,7 @@ export async function startMcpOAuthFlow(
         };
       }
       try {
-        const reg = await registerDynamicClient(asm.registration_endpoint, redirectUri);
+        const reg = await registerDynamicClient(asm.registration_endpoint, redirectUri, allowLoopback);
         clientId = reg.clientId;
         clientSecret = reg.clientSecret;
       } catch (err) {
@@ -780,7 +854,15 @@ export async function getMcpOAuthStatusesWithProbe(
   await Promise.all(
     toProbe.map(async (rawUrl) => {
       const key = normalizeServerUrl(rawUrl);
-      const res = await probeMcpServer(key, PUBLIC_PROBE_TIMEOUT_MS);
+      let allowLoopback = false;
+      try {
+        const parsed = new URL(key);
+        allowLoopback = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
+        validateOAuthEndpointUrl(key, allowLoopback);
+      } catch {
+        return;
+      }
+      const res = await probeMcpServer(key, allowLoopback, PUBLIC_PROBE_TIMEOUT_MS);
       if (res.status >= 200 && res.status < 300) {
         publicProbeCache.set(key, { isPublic: true, checkedAt: Date.now() });
         lastErrorByUrl.delete(key);
@@ -835,7 +917,7 @@ export async function getValidMcpOAuthToken(
       if (record.clientSecret) body.set("client_secret", record.clientSecret);
       if (record.resource) body.set("resource", record.resource);
 
-      const refreshed = await exchangeToken({ tokenEndpoint, body });
+      const refreshed = await exchangeToken({ tokenEndpoint, body, allowLoopback });
       const latestRecords = readStore(storePath);
       const updated: StoredOAuthRecord = {
         ...record,

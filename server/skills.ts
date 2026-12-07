@@ -159,14 +159,39 @@ export function sanitizeSkillSlug(name: string): string {
     .slice(0, 64);
 }
 
+export function validateGitBranch(branch: string): string | null {
+  const trimmed = branch.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".") ||
+    trimmed.includes("..") ||
+    !/^[A-Za-z0-9._/-]+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function normalizeGitRepoUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
   // Shorthand: owner/repo -> https://github.com/owner/repo.git
   if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
     return `https://github.com/${trimmed}.git`;
   }
-  if (/^https?:\/\/\S+$/i.test(trimmed) || /^git@[^:\s]+:\S+$/i.test(trimmed) || /^ssh:\/\/\S+$/i.test(trimmed)) {
+  if (/^https:\/\/\S+$/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
+  if (/^git@[A-Za-z0-9.-]+:[A-Za-z0-9_./-]+$/.test(trimmed) || /^ssh:\/\/[A-Za-z0-9._@-]+(?::\d+)?\/[A-Za-z0-9_./-]+$/i.test(trimmed)) {
     return trimmed;
   }
   return null;
@@ -225,13 +250,64 @@ function allowedGlobalRoots(home = os.homedir()): Record<SkillRootScope, string>
 function isPathInsideRoot(filePath: string, rootDir: string): boolean {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedFile = path.resolve(filePath);
-  return resolvedFile.startsWith(`${resolvedRoot}${path.sep}`);
+  const rel = path.relative(resolvedRoot, resolvedFile);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-function isAllowedSkillFile(filePath: string, extraRoots: readonly string[] = []): boolean {
-  if (path.basename(filePath) !== "SKILL.md") return false;
+/**
+ * Validates that `filePath` is a `SKILL.md` inside a skill subdirectory strictly
+ * contained within one of the allowed roots (never directly at the root itself)
+ * and does not escape the root via symlinks.
+ */
+function findConfinedSkillRoot(
+  filePath: string,
+  roots: readonly string[],
+  opts: { allowSymlinkDir: boolean },
+): string | null {
+  if (path.basename(filePath) !== "SKILL.md") return null;
+  const resolvedFile = path.resolve(filePath);
+  const skillDir = path.dirname(resolvedFile);
+
+  const matchedRoot = roots.find((root) => isPathInsideRoot(skillDir, root));
+  if (!matchedRoot) return null;
+
+  const resolvedRoot = path.resolve(matchedRoot);
+  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
+
+  if (existsSync(skillDir)) {
+    const dirStat = lstatSync(skillDir);
+    if (dirStat.isSymbolicLink()) {
+      if (!opts.allowSymlinkDir) return null;
+      // Ensure parent of the symlink itself is inside realRoot (never deleting outside root).
+      const realParent = realpathSync(path.dirname(skillDir));
+      if (realParent !== realRoot && !isPathInsideRoot(realParent, realRoot)) return null;
+      return resolvedRoot;
+    }
+    const realDir = realpathSync(skillDir);
+    if (!isPathInsideRoot(realDir, realRoot)) return null;
+  }
+
+  if (existsSync(resolvedFile)) {
+    const fileStat = lstatSync(resolvedFile);
+    if (fileStat.isSymbolicLink()) return null;
+    const realFile = realpathSync(resolvedFile);
+    if (!isPathInsideRoot(realFile, realRoot)) return null;
+  }
+
+  return resolvedRoot;
+}
+
+function isAllowedSkillFile(
+  filePath: string,
+  extraRoots: readonly string[] = [],
+  opts: { allowSymlinkDir?: boolean } = {},
+): boolean {
   const roots = [...Object.values(allowedGlobalRoots()), ...extraRoots];
-  return roots.some((root) => isPathInsideRoot(filePath, root));
+  try {
+    return findConfinedSkillRoot(filePath, roots, { allowSymlinkDir: Boolean(opts.allowSymlinkDir) }) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function scanDirectory(
@@ -568,6 +644,9 @@ export async function saveLocalSkill(
     const skillDir = path.join(rootDir, slug);
     const skillFile = path.join(skillDir, "SKILL.md");
     mkdirSync(skillDir, { recursive: true });
+    if (!isAllowedSkillFile(skillFile, extraRoots, { allowSymlinkDir: false })) {
+      return { ok: false, error: "Refused to write outside allowed skill directories." };
+    }
     const content =
       typeof input.raw === "string" && input.raw.trim()
         ? `${input.raw.replace(/\r\n?/g, "\n").trimEnd()}\n`
@@ -585,10 +664,10 @@ export function deleteLocalSkill(
   extraRoots: readonly string[] = [],
 ): { ok: true } | { ok: false; error: string } {
   try {
-    if (!isAllowedSkillFile(skillFilePath, extraRoots)) {
+    if (!isAllowedSkillFile(skillFilePath, extraRoots, { allowSymlinkDir: true })) {
       return { ok: false, error: "Refused to delete outside allowed skill directories." };
     }
-    const skillDir = path.dirname(skillFilePath);
+    const skillDir = path.dirname(path.resolve(skillFilePath));
     if (!existsSync(skillDir)) {
       return { ok: false, error: "Skill directory does not exist." };
     }
@@ -607,10 +686,21 @@ export function deleteLocalSkill(
 
 function discoverSkillDirsInRepo(repoDir: string, maxDepth = 4): string[] {
   const found: string[] = [];
+  const repoReal = existsSync(repoDir) ? realpathSync(repoDir) : path.resolve(repoDir);
   const walk = (dir: string, depth: number) => {
     if (depth > maxDepth) return;
-    if (existsSync(path.join(dir, "SKILL.md"))) {
-      found.push(dir);
+    const skillFile = path.join(dir, "SKILL.md");
+    if (existsSync(skillFile)) {
+      try {
+        if (!lstatSync(skillFile).isSymbolicLink()) {
+          const realDir = realpathSync(dir);
+          if (realDir === repoReal || isPathInsideRoot(realDir, repoReal)) {
+            found.push(dir);
+          }
+        }
+      } catch {
+        // Ignore unreadable entries
+      }
       return;
     }
     let entries: string[];
@@ -623,7 +713,8 @@ function discoverSkillDirsInRepo(repoDir: string, maxDepth = 4): string[] {
       if (entry === ".git" || entry === "node_modules" || entry === ".github") continue;
       const child = path.join(dir, entry);
       try {
-        if (statSync(child).isDirectory()) {
+        const st = lstatSync(child);
+        if (!st.isSymbolicLink() && st.isDirectory()) {
           walk(child, depth + 1);
         }
       } catch {
@@ -699,9 +790,13 @@ async function runGit(args: string[], timeout = GIT_TIMEOUT_MS): Promise<string>
 }
 
 async function fetchRemoteHeadSha(url: string, branch: string): Promise<string | null> {
+  const safeUrl = normalizeGitRepoUrl(url);
+  if (!safeUrl) return null;
+  const safeBranch = branch && branch !== "HEAD" ? validateGitBranch(branch) : null;
+  if (branch && branch !== "HEAD" && !safeBranch) return null;
   try {
-    const ref = branch && branch !== "HEAD" ? `refs/heads/${branch}` : "HEAD";
-    const out = await runGit(["ls-remote", url, ref], GIT_LS_REMOTE_TIMEOUT_MS);
+    const ref = safeBranch ? `refs/heads/${safeBranch}` : "HEAD";
+    const out = await runGit(["ls-remote", "--", safeUrl, ref], GIT_LS_REMOTE_TIMEOUT_MS);
     const first = out.split(/\s+/)[0]?.trim();
     return first && /^[0-9a-f]{7,40}$/i.test(first) ? first : null;
   } catch {
@@ -772,8 +867,20 @@ export async function addSkillRepo(
   }
 
   try {
-    const cleanBranch = input.branch?.trim();
-    const cloneArgs = ["clone", "--depth", "1", ...(cleanBranch ? ["-b", cleanBranch] : []), normalizedUrl, localPath];
+    const rawBranch = input.branch?.trim();
+    const cleanBranch = rawBranch ? validateGitBranch(rawBranch) : null;
+    if (rawBranch && !cleanBranch) {
+      return { ok: false, error: `Invalid Git branch name: "${rawBranch}".` };
+    }
+    const cloneArgs = [
+      "clone",
+      "--depth",
+      "1",
+      ...(cleanBranch ? ["-b", cleanBranch] : []),
+      "--",
+      normalizedUrl,
+      localPath,
+    ];
     await runGit(cloneArgs);
 
     const currentSha = await runGit(["-C", localPath, "rev-parse", "HEAD"]);
@@ -805,9 +912,10 @@ export async function addSkillRepo(
 
 export async function updateSkillRepo(
   id: string,
-  opts?: { manifestPath?: string; targetRoot?: string },
+  opts?: { manifestPath?: string; targetRoot?: string; reposBaseDir?: string },
 ): Promise<{ ok: true; repo: SkillRepoStatus } | { ok: false; error: string }> {
   const manifestPath = opts?.manifestPath ?? defaultReposManifestPath();
+  const reposBaseDir = opts?.reposBaseDir ?? defaultReposBaseDir();
   const repos = readReposManifest(manifestPath);
   const idx = repos.findIndex((r) => r.id === id);
   if (idx === -1) {
@@ -815,13 +923,21 @@ export async function updateSkillRepo(
   }
 
   const repo = repos[idx]!;
+  const safeUrl = normalizeGitRepoUrl(repo.url);
+  const safeBranch = validateGitBranch(repo.branch);
+  if (!safeUrl || !safeBranch) {
+    return { ok: false, error: "Refused to update repository with invalid URL or branch name." };
+  }
+  if (!isPathInsideRoot(repo.localPath, reposBaseDir)) {
+    return { ok: false, error: "Refused to update repository outside skill repos directory." };
+  }
   const targetRoot = opts?.targetRoot ?? (repo.mode === "lazy" ? defaultLazySkillsDir() : defaultAgentsSkillsDir());
   try {
     if (!existsSync(repo.localPath)) {
       mkdirSync(path.dirname(repo.localPath), { recursive: true });
-      await runGit(["clone", "--depth", "1", "-b", repo.branch, repo.url, repo.localPath]);
+      await runGit(["clone", "--depth", "1", "-b", safeBranch, "--", safeUrl, repo.localPath]);
     } else {
-      await runGit(["-C", repo.localPath, "fetch", "--depth", "1", "origin", repo.branch]);
+      await runGit(["-C", repo.localPath, "fetch", "--depth", "1", "origin", "--", safeBranch]);
       await runGit(["-C", repo.localPath, "reset", "--hard", "FETCH_HEAD"]);
     }
 
@@ -846,9 +962,10 @@ export async function updateSkillRepo(
 
 export function removeSkillRepo(
   id: string,
-  opts?: { manifestPath?: string; targetRoot?: string },
+  opts?: { manifestPath?: string; targetRoot?: string; reposBaseDir?: string },
 ): { ok: true } | { ok: false; error: string } {
   const manifestPath = opts?.manifestPath ?? defaultReposManifestPath();
+  const reposBaseDir = opts?.reposBaseDir ?? defaultReposBaseDir();
   const repos = readReposManifest(manifestPath);
   const repo = repos.find((r) => r.id === id);
   if (!repo) {
@@ -872,7 +989,10 @@ export function removeSkillRepo(
       }
     }
     if (existsSync(repo.localPath)) {
-      rmSync(repo.localPath, { recursive: true, force: true });
+      const realBase = existsSync(reposBaseDir) ? realpathSync(reposBaseDir) : path.resolve(reposBaseDir);
+      if (isPathInsideRoot(repo.localPath, reposBaseDir) && isPathInsideRoot(repoReal, realBase)) {
+        rmSync(repo.localPath, { recursive: true, force: true });
+      }
     }
     writeReposManifest(
       repos.filter((r) => r.id !== id),
@@ -926,23 +1046,26 @@ export function toggleLocalSkillMode(
     if (path.basename(skillFilePath) !== "SKILL.md") {
       return { ok: false, error: "Expected a SKILL.md file." };
     }
-    const inGlobalRoot = Object.values(roots).some((root) => isPathInsideRoot(skillFilePath, root));
-    if (!inGlobalRoot) {
-      return { ok: false, error: "Only global user skills can be toggled between Lazy and Eager." };
-    }
-
-    const srcDir = path.dirname(skillFilePath);
+    const resolvedFile = path.resolve(skillFilePath);
+    const srcDir = path.dirname(resolvedFile);
     if (!existsSync(srcDir)) {
       return { ok: false, error: "Skill directory does not exist." };
     }
     if (lstatSync(srcDir).isSymbolicLink()) {
       return { ok: false, error: "Git-managed skills must be toggled from their Git library row." };
     }
+    const matchedRoot = findConfinedSkillRoot(resolvedFile, Object.values(roots), { allowSymlinkDir: false });
+    if (!matchedRoot) {
+      return { ok: false, error: "Only global user skills can be toggled between Lazy and Eager." };
+    }
 
-    const currentlyLazy = isPathInsideRoot(skillFilePath, roots.lazy);
+    const currentlyLazy = isPathInsideRoot(srcDir, roots.lazy);
     const nextLazy = !currentlyLazy;
     const dstRoot = nextLazy ? roots.lazy : roots.agents;
-    const slug = path.basename(srcDir);
+    const slug = sanitizeSkillSlug(path.basename(srcDir));
+    if (!slug) {
+      return { ok: false, error: "Invalid skill directory name." };
+    }
     const dstDir = path.join(dstRoot, slug);
 
     if (existsSync(dstDir)) {
