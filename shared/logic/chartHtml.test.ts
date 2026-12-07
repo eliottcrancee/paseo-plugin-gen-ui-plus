@@ -150,7 +150,7 @@ describe("chart html", () => {
     const html = buildChartHtml(
       spec({ type: "line", series: [line("A", [1, 2, 3]), line("B", [3, 2, 1], { tone: "warn" })] }),
     );
-    expect(html).toContain('stroke="var(--primary)"');
+    expect(html).toContain('stroke="#3b82f6"');
     expect(html).toContain('stroke="var(--warning)"');
     // The legend agrees with the strokes.
     expect(html).toContain("background:var(--warning)");

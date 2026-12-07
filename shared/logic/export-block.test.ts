@@ -32,6 +32,19 @@ Card("Summary", [Metric("Count", fmt($n))])`);
     expect(extractCsvFromNodes(roots)).toBe("Label,Revenue,Cost\nQ1,10,5\nQ2,20,8");
   });
 
+  it("extracts CSV and Markdown table values from Chart nodes with object series", () => {
+    const roots = evalSpec(`Chart("line", ["00h", "01h"], {
+  "01/05 Réel": {values: [105.93, 103.88], tone: "good", strokeWidth: 2},
+  "01/05 Prédit": {values: [100.37, 89.83], tone: "info", dashed: true}
+}, unit: "€/MWh")`);
+    expect(extractCsvFromNodes(roots)).toBe(
+      "Label,01/05 Réel,01/05 Prédit\n00h,105.93,100.37\n01h,103.88,89.83",
+    );
+    const md = exportNodesToMarkdown(roots);
+    expect(md).toContain("| 00h | 105.93 | 100.37 |");
+    expect(md).toContain("| 01h | 103.88 | 89.83 |");
+  });
+
   it("returns null for blocks with no tabular or chart data", () => {
     const roots = evalSpec(`Card("Note", [Text("Hello world")])`);
     expect(extractCsvFromNodes(roots)).toBeNull();

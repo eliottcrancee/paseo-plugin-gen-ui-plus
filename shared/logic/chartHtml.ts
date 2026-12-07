@@ -115,7 +115,7 @@ export const CHART_TYPES: readonly ChartType[] = [
 ];
 
 const TONE_VAR: Record<Tone, string> = {
-  info: "var(--primary)",
+  info: "#3b82f6",
   good: "var(--success)",
   warn: "var(--warning)",
   bad: "var(--destructive)",

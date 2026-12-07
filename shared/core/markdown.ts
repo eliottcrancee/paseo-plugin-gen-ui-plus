@@ -492,7 +492,10 @@ function block(node: UiNode): string {
       const named: [string, readonly Value[]][] = Array.isArray(series)
         ? [["Value", series]]
         : isPlainObject(series)
-          ? Object.entries(series).map(([name, values]) => [name, list(values)])
+          ? Object.entries(series).map(([name, entry]) => [
+              name,
+              isPlainObject(entry) && "values" in entry ? list(entry.values) : list(entry),
+            ])
           : [];
       const labels = list(props.labels);
       if (props.type === "pie") {

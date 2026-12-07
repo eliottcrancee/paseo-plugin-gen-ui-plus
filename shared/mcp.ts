@@ -361,6 +361,7 @@ function chartsSection(): string {
     "- `showGrid` (default `true`), `showLegend` (default auto).",
     "Rules:",
     "- `series` must be `[numbers]` or `{Name: [numbers]}` or `{Name: {values: [numbers], tone?, dashed?, lineDash?, strokeWidth?, fillOpacity?, pointRadius?}}` — NEVER a list of `{x, y}` objects.",
+    "- Omit `tone` by default so each series automatically gets a distinct color from the 10-color palette; set `tone` (`info`=blue, `good`=green, `warn`=amber, `bad`=red) only for semantic meaning.",
     "- Every series `values` array must match `labels.length` (except `scatter`).",
     "- `radar` requires at least 3 labels.",
   ].join("\n\n");
