@@ -18,7 +18,7 @@ import {
   type IndexedDataFrameRow,
 } from "../../shared/logic/dataframe";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Modal as RNModal, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../shared/logic/calendarMath";
 import { formatShare, funnelStages, percentages, pieSlices } from "../../shared/logic/chartMath";
 import { canRenderWebIframe, createSandboxedIframeController, themeVarsKey, type SandboxedIframeController } from "../web";
@@ -450,6 +450,7 @@ function DataFrameView({
   height?: number;
 }) {
   const { theme, compact } = useUiRuntime();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const toast = useToast();
 
   const columns = useMemo(() => resolveDataFrameColumns(rawColumns, rows), [rawColumns, rows]);
@@ -467,6 +468,22 @@ function DataFrameView({
   const [hiddenCols, setHiddenCols] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState(false);
   const [selectedRow, setSelectedRow] = useState<IndexedDataFrameRow | null>(null);
+
+  useEffect(() => {
+    if (!expanded || Platform.OS !== "web") return;
+    const win = (globalThis as {
+      addEventListener?: (t: string, h: (e: { key?: string }) => void) => void;
+      removeEventListener?: (t: string, h: (e: { key?: string }) => void) => void;
+    });
+    const onKey = (e: { key?: string }) => {
+      if (e.key === "Escape") {
+        if (selectedRow) setSelectedRow(null);
+        else setExpanded(false);
+      }
+    };
+    win.addEventListener?.("keydown", onKey);
+    return () => win.removeEventListener?.("keydown", onKey);
+  }, [expanded, selectedRow]);
 
   const visibleCols = useMemo(
     () =>
@@ -775,7 +792,7 @@ function DataFrameView({
           setPage(0);
         }}
         onSelectRow={setSelectedRow}
-        maxHeight={inModal ? 540 : height}
+        maxHeight={inModal ? Math.max(240, Math.round(winHeight * 0.56)) : height}
         compact={compact}
         theme={theme}
       />
@@ -882,23 +899,174 @@ function DataFrameView({
     </View>
   );
 
+  const rowInspectorContent = selectedRow ? (
+    <ScrollView style={{ maxHeight: 460 }}>
+      <View style={{ gap: 8 }}>
+        {columns.map((col, idx) => {
+          const val = getRowCell(selectedRow.row, col, idx);
+          const formatted =
+            val !== null && typeof val === "object" && !isNode(val)
+              ? JSON.stringify(val, null, 2)
+              : val === null || val === undefined
+                ? "null"
+                : formatDataFrameCell(val);
+          return (
+            <View
+              key={`${col.key}:${idx}`}
+              style={{
+                padding: 8,
+                borderRadius: 7,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.border,
+                gap: 4,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
+                  {col.label} ({col.type})
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    void copyText(formatted);
+                    toast.show(`Copied ${col.label}`, { variant: "success" });
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 11 }}>Copy</Text>
+                </Pressable>
+              </View>
+              {isNode(val) ? (
+                <RenderNode node={val} />
+              ) : (
+                <Text
+                  selectable
+                  style={{
+                    color: val === null || val === undefined ? theme.colors.foregroundMuted : theme.colors.foreground,
+                    fontSize: 12.5,
+                    fontFamily: typeof val === "number" || typeof val === "object" ? "monospace" : undefined,
+                  }}
+                >
+                  {formatted}
+                </Text>
+              )}
+            </View>
+          );
+        })}
+      </View>
+    </ScrollView>
+  ) : null;
+
   return (
     <InTableContext.Provider value={true}>
       {renderExplorer(false)}
 
       {expanded ? (
-        <Modal
-          title={title ? `${title} (${rows.length.toLocaleString("en-US")} rows)` : `DataFrame (${rows.length.toLocaleString("en-US")} rows)`}
-          open={true}
-          onOpenChange={(open) => {
-            if (!open) setExpanded(false);
+        <RNModal
+          transparent
+          animationType="fade"
+          visible
+          onRequestClose={() => {
+            if (selectedRow) setSelectedRow(null);
+            else setExpanded(false);
           }}
+          statusBarTranslucent
         >
-          <Modal.Content>{renderExplorer(true)}</Modal.Content>
-        </Modal>
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: "rgba(0, 0, 0, 0.72)",
+              justifyContent: "center",
+              alignItems: "center",
+              padding: compact ? 10 : 24,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close expanded DataFrame"
+              onPress={() => {
+                if (selectedRow) setSelectedRow(null);
+                else setExpanded(false);
+              }}
+              style={StyleSheet.absoluteFill}
+            />
+            <View
+              style={{
+                width: Math.min(1440, Math.max(320, winWidth - (compact ? 20 : 48))),
+                maxHeight: Math.max(360, winHeight - (compact ? 24 : 48)),
+                borderRadius: 12,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+                overflow: "hidden",
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 16,
+                  paddingVertical: 12,
+                  borderBottomWidth: StyleSheet.hairlineWidth,
+                  borderBottomColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                  {title
+                    ? `${title} (${rows.length.toLocaleString("en-US")} rows)`
+                    : `DataFrame Explorer (${rows.length.toLocaleString("en-US")} rows)`}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Close"
+                  onPress={() => setExpanded(false)}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+                    ✕ Close
+                  </Text>
+                </Pressable>
+              </View>
+              <ScrollView style={{ padding: 16 }} contentContainerStyle={{ gap: 12 }}>
+                {renderExplorer(true)}
+                {selectedRow ? (
+                  <View
+                    style={{
+                      marginTop: 4,
+                      padding: 12,
+                      borderRadius: 10,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: theme.colors.accent,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                        Row #{(selectedRow.originalIndex + 1).toLocaleString("en-US")}
+                      </Text>
+                      <Pressable onPress={() => setSelectedRow(null)}>
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Dismiss</Text>
+                      </Pressable>
+                    </View>
+                    {rowInspectorContent}
+                  </View>
+                ) : null}
+              </ScrollView>
+            </View>
+          </View>
+        </RNModal>
       ) : null}
 
-      {selectedRow ? (
+      {!expanded && selectedRow ? (
         <Modal
           title={`Row #${(selectedRow.originalIndex + 1).toLocaleString("en-US")}`}
           open={true}
@@ -906,62 +1074,7 @@ function DataFrameView({
             if (!open) setSelectedRow(null);
           }}
         >
-          <Modal.Content>
-            <ScrollView style={{ maxHeight: 460 }}>
-              <View style={{ gap: 8 }}>
-                {columns.map((col, idx) => {
-                  const val = getRowCell(selectedRow.row, col, idx);
-                  const formatted =
-                    val !== null && typeof val === "object" && !isNode(val)
-                      ? JSON.stringify(val, null, 2)
-                      : val === null || val === undefined
-                        ? "null"
-                        : formatDataFrameCell(val);
-                  return (
-                    <View
-                      key={`${col.key}:${idx}`}
-                      style={{
-                        padding: 8,
-                        borderRadius: 7,
-                        backgroundColor: theme.colors.surface2,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: theme.colors.border,
-                        gap: 4,
-                      }}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
-                          {col.label} ({col.type})
-                        </Text>
-                        <Pressable
-                          onPress={() => {
-                            void copyText(formatted);
-                            toast.show(`Copied ${col.label}`, { variant: "success" });
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.accent, fontSize: 11 }}>Copy</Text>
-                        </Pressable>
-                      </View>
-                      {isNode(val) ? (
-                        <RenderNode node={val} />
-                      ) : (
-                        <Text
-                          selectable
-                          style={{
-                            color: val === null || val === undefined ? theme.colors.foregroundMuted : theme.colors.foreground,
-                            fontSize: 12.5,
-                            fontFamily: typeof val === "number" || typeof val === "object" ? "monospace" : undefined,
-                          }}
-                        >
-                          {formatted}
-                        </Text>
-                      )}
-                    </View>
-                  );
-                })}
-              </View>
-            </ScrollView>
-          </Modal.Content>
+          <Modal.Content>{rowInspectorContent}</Modal.Content>
         </Modal>
       ) : null}
     </InTableContext.Provider>
