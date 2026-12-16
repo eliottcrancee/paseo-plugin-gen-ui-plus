@@ -236,12 +236,37 @@ function cell(value: Value): string {
 }
 
 function table(columns: readonly Value[], rows: readonly Value[]): string {
-  const header = columns.map(cell);
-  const body = rows.map((row) => (Array.isArray(row) ? row : [row]).map(cell));
+  let cols = columns;
+  if (cols.length === 0 && rows.length > 0 && isPlainObject(rows[0]) && !("kind" in rows[0])) {
+    cols = Object.keys(rows[0] as Record<string, Value>);
+  }
+  const colDefs = cols.map((col) => {
+    if (isPlainObject(col) && !("kind" in col)) {
+      const rec = col as Record<string, Value>;
+      const lbl = inline(rec.label ?? rec.key);
+      const key = inline(rec.key ?? rec.label);
+      return { key: key || lbl, label: lbl || key };
+    }
+    const lbl = cell(col);
+    return { key: lbl, label: lbl };
+  });
+  const header = colDefs.map((c) => c.label);
+  const body = rows.slice(0, 500).map((row) => {
+    if (Array.isArray(row)) return row.map(cell);
+    if (isPlainObject(row) && !("kind" in row)) {
+      const rec = row as Record<string, Value>;
+      return colDefs.map((c) => cell(rec[c.key] ?? rec[c.label] ?? null));
+    }
+    return [cell(row)];
+  });
   const width = body.reduce((widest, cells) => Math.max(widest, cells.length), header.length);
   if (width === 0) return "";
   const line = (cells: readonly string[]) => `| ${Array.from({ length: width }, (_, i) => cells[i] ?? "").join(" | ")} |`;
-  return [line(header), line(Array(width).fill("---")), ...body.map(line)].join("\n");
+  const lines = [line(header), line(Array(width).fill("---")), ...body.map(line)];
+  if (rows.length > 500) {
+    lines.push("", `_Showing 500 of ${rows.length} rows._`);
+  }
+  return lines.join("\n");
 }
 
 /** A fenced block whose fence is longer than any backtick run inside. */
@@ -485,6 +510,11 @@ function block(node: UiNode): string {
     }
     case "Table":
       return table(list(props.columns), list(props.rows));
+    case "DataFrame": {
+      const dfTitle = inline(props.title);
+      const dfTable = table(list(props.columns), list(props.rows));
+      return dfTitle === "" ? dfTable : paragraphs([`**${dfTitle}**`, dfTable]);
+    }
     case "Chart": {
       const unit = inline(props.unit).trim();
       const withUnit = (name: string) => (unit === "" ? name : `${name} (${unit})`);

@@ -9,7 +9,7 @@ import { COMPONENTS, componentSignature, type ComponentName } from "../shared/co
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-export const MAX_DATA_BYTES = 2 * 1024 * 1024;
+export const MAX_DATA_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 

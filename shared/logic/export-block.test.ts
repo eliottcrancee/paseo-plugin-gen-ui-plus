@@ -45,6 +45,18 @@ Card("Summary", [Metric("Count", fmt($n))])`);
     expect(md).toContain("| 01h | 103.88 | 89.83 |");
   });
 
+  it("extracts CSV and Markdown from DataFrame nodes with inferred object columns", () => {
+    const roots = evalSpec(`DataFrame([
+  { region: "US, West", revenue: 1200, ok: true },
+  { region: "EU", revenue: 950, ok: false }
+], title: "Regional Sales")`);
+    expect(extractCsvFromNodes(roots)).toBe('region,revenue,ok\n"US, West",1200,true\nEU,950,false');
+    const md = exportNodesToMarkdown(roots);
+    expect(md).toContain("**Regional Sales**");
+    expect(md).toContain("| US, West | 1200 | true |");
+    expect(md).toContain("| EU | 950 | false |");
+  });
+
   it("returns null for blocks with no tabular or chart data", () => {
     const roots = evalSpec(`Card("Note", [Text("Hello world")])`);
     expect(extractCsvFromNodes(roots)).toBeNull();

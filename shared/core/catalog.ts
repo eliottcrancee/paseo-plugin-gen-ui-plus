@@ -154,10 +154,31 @@ export const COMPONENTS = {
   Table: {
     group: "Data",
     params: [
-      { name: "columns", kind: "list" },
+      { name: "columns", kind: "list", nullable: true },
       { name: "rows", kind: "list" },
+      { name: "interactive", kind: "boolean", optional: true },
+      { name: "pageSize", kind: "number", optional: true },
+      { name: "searchable", kind: "boolean", optional: true },
+      { name: "summary", kind: "boolean", optional: true },
+      { name: "title", kind: "string", optional: true },
+      { name: "height", kind: "number", optional: true },
     ],
-    summary: "rows: lists of values or components",
+    summary:
+      "rows: lists of values or objects (from Load); columns can be null to infer from objects; automatically switches to interactive Marimo-style DataFrame explorer (search, sort, column filters, stats, pagination) when rows > 12 or interactive: true",
+  },
+  DataFrame: {
+    group: "Data",
+    params: [
+      { name: "rows", kind: "list" },
+      { name: "columns", kind: "list", optional: true, nullable: true },
+      { name: "pageSize", kind: "number", optional: true },
+      { name: "searchable", kind: "boolean", optional: true },
+      { name: "summary", kind: "boolean", optional: true },
+      { name: "title", kind: "string", optional: true },
+      { name: "height", kind: "number", optional: true },
+    ],
+    summary:
+      "Marimo-style interactive DataFrame browser for large datasets (Load('data.csv') / JSON / JSONL): global search, per-column filters (>10, 10..50, null), multi-type sort, column type badges & summary histograms, pagination (10/25/50/100), row inspector, CSV/JSON copy, and fullscreen expand",
   },
   Chart: {
     group: "Data",
@@ -795,5 +816,5 @@ export const LIMITS = {
    * pass 1,000 often and go to a component whole; iterating one in the spec
    * (`.map`, `.filter`, …) is still capped at listLength.
    */
-  loadedListLength: 20_000,
+  loadedListLength: 50_000,
 } as const;

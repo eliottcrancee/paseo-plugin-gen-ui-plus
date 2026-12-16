@@ -37,9 +37,19 @@ function formatCsv(headers: readonly string[], rows: readonly (readonly string[]
 }
 
 function tableNodeToCsv(node: UiNode): string | null {
-  const colsRaw = node.props.columns;
   const rowsRaw = node.props.rows;
-  if (!Array.isArray(colsRaw) || !Array.isArray(rowsRaw) || colsRaw.length === 0) return null;
+  if (!Array.isArray(rowsRaw) || rowsRaw.length === 0) return null;
+
+  let colsRaw = Array.isArray(node.props.columns) ? node.props.columns : [];
+  if (colsRaw.length === 0) {
+    const first = rowsRaw[0];
+    if (first && typeof first === "object" && !Array.isArray(first)) {
+      colsRaw = Object.keys(first as Record<string, Value>);
+    } else if (Array.isArray(first)) {
+      colsRaw = first.map((_, idx) => `Col ${idx + 1}`);
+    }
+  }
+  if (colsRaw.length === 0) return null;
 
   const headers = colsRaw.map((col) => {
     if (typeof col === "string") return col;
@@ -63,7 +73,8 @@ function tableNodeToCsv(node: UiNode): string | null {
             : col && typeof col === "object" && !Array.isArray(col)
               ? String((col as Record<string, Value>).key ?? headers[i] ?? "")
               : headers[i] ?? "";
-        return formatCellValue(rec[key] ?? null);
+        const label = headers[i] ?? key;
+        return formatCellValue(rec[key] ?? rec[label] ?? null);
       });
     }
     return [formatCellValue(row)];
@@ -157,12 +168,12 @@ function walkNodes(nodes: readonly UiNode[], visitor: (node: UiNode) => void): v
   }
 }
 
-/** Extracts CSV from the first Table, EditableTable, or Chart found in `roots`, or null if none. */
+/** Extracts CSV from the first Table, DataFrame, EditableTable, or Chart found in `roots`, or null if none. */
 export function extractCsvFromNodes(roots: readonly UiNode[]): string | null {
   let result: string | null = null;
   walkNodes(roots, (node) => {
     if (result !== null) return;
-    if (node.type === "Table") {
+    if (node.type === "Table" || node.type === "DataFrame") {
       result = tableNodeToCsv(node);
     } else if (node.type === "EditableTable") {
       result = editableTableNodeToCsv(node);

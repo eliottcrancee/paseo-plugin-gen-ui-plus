@@ -1,0 +1,19 @@
+rows = [
+  { id: 101, model: "GLM 5.3 Flash", provider: "greenpt", latency_ms: 420, cost_usd: 0.0012, status: "ok", cached: true },
+  { id: 102, model: "Claude Sonnet 4.6", provider: "anthropic", latency_ms: 1180, cost_usd: 0.0185, status: "ok", cached: false },
+  { id: 103, model: "GPT-5.4", provider: "openai", latency_ms: 1450, cost_usd: 0.024, status: "ok", cached: false },
+  { id: 104, model: "Gemini 3.1 Pro", provider: "google", latency_ms: 980, cost_usd: 0.014, status: "ok", cached: true },
+  { id: 105, model: "GLM 5.3 Flash", provider: "greenpt", latency_ms: 390, cost_usd: 0.001, status: "ok", cached: true },
+  { id: 106, model: "Claude Opus 4.6", provider: "anthropic", latency_ms: 2340, cost_usd: 0.062, status: "warn", cached: false },
+  { id: 107, model: "GPT-5.4 Mini", provider: "openai", latency_ms: 510, cost_usd: 0.0031, status: "ok", cached: true },
+  { id: 108, model: "Gemini 3 Flash", provider: "google", latency_ms: 340, cost_usd: 0.0009, status: "ok", cached: true },
+  { id: 109, model: "Claude Sonnet 4.6", provider: "anthropic", latency_ms: 1290, cost_usd: 0.021, status: "ok", cached: false },
+  { id: 110, model: "GLM 5.3 Flash", provider: "greenpt", latency_ms: 410, cost_usd: 0.0011, status: "ok", cached: true },
+  { id: 111, model: "GPT-5.4", provider: "openai", latency_ms: 1620, cost_usd: 0.029, status: "error", cached: false },
+  { id: 112, model: "Gemini 3.1 Pro", provider: "google", latency_ms: 1050, cost_usd: 0.015, status: "ok", cached: false },
+  { id: 113, model: "Claude Sonnet 4.6", provider: "anthropic", latency_ms: 1140, cost_usd: 0.0175, status: "ok", cached: true },
+  { id: 114, model: "GPT-5.4 Mini", provider: "openai", latency_ms: 480, cost_usd: 0.0028, status: "ok", cached: true }
+]
+Card("Model Inference Runs", [
+  DataFrame(rows, title: "Benchmark Traces", pageSize: 10, searchable: true, summary: true)
+])
