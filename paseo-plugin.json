@@ -4,9 +4,10 @@
   "description": "Agents answer with charts, diagrams, maps, plans and forms rendered inline in the chat.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-chat.png",
-    "assets/screenshot-gallery.png",
-    "assets/screenshot-playground.png"
+    "assets/presentation.png",
+    "assets/screenshot-dashboard.png",
+    "assets/screenshot-charts.png",
+    "assets/screenshot-scatter-audio.png"
   ],
   "requirements": {
     "paseo": ">=0.13.0"
