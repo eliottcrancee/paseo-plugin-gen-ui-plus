@@ -274,7 +274,6 @@ function ChartSandbox({ spec }: { spec: ChartSpecInfo }) {
   }, []);
 
   useEffect(() => {
-    if (measuredWidth === null) return;
     setError(null);
     controllerRef.current?.update(html, theme);
   }, [html, themeKey, measuredWidth]);
@@ -286,7 +285,7 @@ function ChartSandbox({ spec }: { spec: ChartSpecInfo }) {
         const rawW = e.nativeEvent.layout.width;
         if (rawW > 0) {
           // Quantize to 20px steps so subpixel layout jitters don't trigger unnecessary redraws.
-          const snapped = Math.max(220, Math.min(960, Math.round(rawW / 20) * 20));
+          const snapped = Math.max(220, Math.min(1200, Math.round(rawW / 20) * 20));
           setMeasuredWidth((prev) => (prev === snapped ? prev : snapped));
         }
       }}

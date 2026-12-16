@@ -237,15 +237,18 @@ export function MapView({ props }: { props: Props }) {
     };
   }, [geocode, places]);
 
-  const mapSize = { width: 520, height: 220 };
+  const [measuredWidth, setMeasuredWidth] = useState(520);
+  const requestedHeight = finiteNumber(props.height);
+  const mapHeight = requestedHeight !== null ? Math.max(160, Math.min(600, Math.round(requestedHeight))) : 260;
+  const mapSize = useMemo(() => ({ width: measuredWidth, height: mapHeight }), [measuredWidth, mapHeight]);
   const worldPoints = useMemo(() => resolved.map((p) => project(p.lat, p.lng)), [resolved]);
-  const fitted = useMemo(() => fitView(worldPoints, mapSize, 36, 15), [worldPoints]);
+  const fitted = useMemo(() => fitView(worldPoints, mapSize, 36, 15), [worldPoints, mapSize]);
   const [zoomDelta, setZoomDelta] = useState(0);
   const view = useMemo(
     () => zoomAround(fitted, fitted.zoom + zoomDelta, { left: mapSize.width / 2, top: mapSize.height / 2 }, mapSize),
-    [fitted, zoomDelta],
+    [fitted, zoomDelta, mapSize],
   );
-  const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view]);
+  const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view, mapSize]);
   const [tileData, setTileData] = useState<ReadonlyMap<string, string>>(new Map());
 
   useEffect(() => {
@@ -276,7 +279,16 @@ export function MapView({ props }: { props: Props }) {
       }}
     >
       {resolved.length > 0 ? (
-        <View style={{ width: "100%", height: mapSize.height, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+        <View
+          style={{ width: "100%", height: mapSize.height, backgroundColor: theme.colors.surface1, overflow: "hidden" }}
+          onLayout={(e) => {
+            const rawW = e.nativeEvent.layout.width;
+            if (rawW > 0) {
+              const snapped = Math.max(220, Math.min(1200, Math.round(rawW / 16) * 16));
+              setMeasuredWidth((prev) => (prev === snapped ? prev : snapped));
+            }
+          }}
+        >
           {tiles.map((tile) => {
             const uri = tileData.get(`${tile.z}/${tile.x}/${tile.y}`);
             return uri ? (

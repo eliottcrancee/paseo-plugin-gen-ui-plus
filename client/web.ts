@@ -243,16 +243,42 @@ button{cursor:pointer;padding:6px 12px;border:1px solid var(--border);border-rad
 input,select,textarea{padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--background)}`;
 
 const BOOTSTRAP = `(function(){
-var host=window.parent,last=-1;
+var host=window.parent,last=-1,raf=0;
 function post(m){m.source="genui-app";host.postMessage(m,"*");}
+function contentHeight(){
+var b=document.body,de=document.documentElement;
+if(!b)return de?Math.ceil(de.getBoundingClientRect().height):0;
+var winH=window.innerHeight||0;
+var bs=getComputedStyle(b);
+var rectH=Math.ceil(b.getBoundingClientRect().height);
+var scrollH=Math.ceil(b.scrollHeight);
+var lockedToViewport=winH>0&&Math.abs(rectH-winH)<=2&&(bs.height===winH+"px"||bs.minHeight===winH+"px");
+if(lockedToViewport){
+if(scrollH>winH+2)return scrollH;
+var hasFlexCanvas=!!b.querySelector("canvas,svg[width='100%'],[style*='flex:1'],[style*='flex: 1']");
+return hasFlexCanvas?Math.max(winH,360):rectH;
+}
+return Math.max(rectH,scrollH);
+}
 function measure(){
-var b=document.body,h=Math.ceil(b?b.getBoundingClientRect().height:document.documentElement.getBoundingClientRect().height);
+raf=0;
+var h=contentHeight();
 if(h>0&&h!==last){last=h;post({type:"height",height:h});}
 }
-var ro=new ResizeObserver(measure);
+function schedule(){if(!raf)raf=requestAnimationFrame(measure);}
+var ro=new ResizeObserver(schedule);
 ro.observe(document.documentElement);
-document.addEventListener("DOMContentLoaded",function(){if(document.body)ro.observe(document.body);measure();});
-addEventListener("load",measure);
+var mo=new MutationObserver(schedule);
+function attach(){
+if(document.body){
+ro.observe(document.body);
+mo.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
+}
+schedule();
+}
+if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",attach);}else{attach();}
+addEventListener("load",schedule);
+addEventListener("resize",schedule);
 addEventListener("error",function(e){post({type:"error",message:String(e.message||"Script error")});});
 })();`;
 
@@ -337,7 +363,7 @@ export function createSandboxedIframeController(
     if (data.source !== "genui-app") return;
     if (data.type === "height" && typeof data.height === "number" && Number.isFinite(data.height)) {
       const floor = options.minHeight ?? 80;
-      const clamped = Math.min(1400, Math.max(floor, Math.ceil(data.height)));
+      const clamped = Math.min(2000, Math.max(floor, Math.ceil(data.height)));
       iframe.style.height = `${clamped}px`;
       options.onHeight(clamped);
     } else if (data.type === "error" && typeof data.message === "string") {
@@ -351,8 +377,9 @@ export function createSandboxedIframeController(
     update(html: string, theme: PluginTheme, minHeight?: number) {
       const nextSrcdoc = buildSrcdoc(html, theme);
       if (nextSrcdoc === lastSrcdoc) return;
+      const isInitial = lastSrcdoc === "";
       lastSrcdoc = nextSrcdoc;
-      if (minHeight !== undefined) {
+      if (isInitial && minHeight !== undefined) {
         iframe.style.height = `${minHeight}px`;
       }
       iframe.srcdoc = nextSrcdoc;

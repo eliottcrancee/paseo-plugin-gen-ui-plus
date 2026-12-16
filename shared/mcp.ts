@@ -344,7 +344,7 @@ function syntaxSection(extraFolders: readonly string[]): string {
     "Named arguments go last and are lowercase: `Slider($n, 0, 10, label: \"N\")`.",
     `Actions: ${ACTION_LIST}; a list runs in order; \`Send\` posts as the user.`,
     `Data: \`Load("path")\` reads JSON/CSV/TSV/JSONL from the workspace, \`$BB_THREAD_STORAGE/x.json\`, or \`/tmp\` into lists/objects, and other files (logs, tsc output) as text. \`Snippet\` and \`Image\` read files the same way.${extraFolders.length > 0 ? ` Extra allowed folders: ${extraFolders.join(", ")}.` : ""}`,
-    "Custom visuals / games / simulations: write a ```app block containing a self-contained HTML page (inline CSS/JS, CSS vars `--foreground`, `--muted-foreground`, `--border`, `--primary`, `--card`; sandboxed, no network).",
+    "Custom visuals / games / simulations: write a ```app block containing a self-contained HTML page (inline CSS/JS, CSS vars `--foreground`, `--muted-foreground`, `--border`, `--primary`, `--card`; sandboxed, no network). Give `<canvas>` or the app root an explicit pixel height (e.g. `height: 360px` or `min-height: 320px`) rather than `height: 100vh` so the iframe sizes cleanly.",
   ].join("\n\n");
 }
 

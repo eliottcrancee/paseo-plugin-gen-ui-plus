@@ -435,7 +435,7 @@ export function AppBlockView({
 }) {
   const containerRef = useRef<View | null>(null);
   const controllerRef = useRef<SandboxedIframeController | null>(null);
-  const [height, setHeight] = useState(180);
+  const [height, setHeight] = useState(360);
   const [error, setError] = useState<string | null>(null);
   const webSupported = canRenderWebIframe();
   const themeKey = themeVarsKey(theme);
@@ -443,7 +443,8 @@ export function AppBlockView({
   useEffect(() => {
     if (!complete || !webSupported || !containerRef.current) return;
     const ctrl = createSandboxedIframeController(containerRef.current, {
-      height: 180,
+      height: 360,
+      minHeight: 80,
       onHeight: setHeight,
       onError: setError,
     });

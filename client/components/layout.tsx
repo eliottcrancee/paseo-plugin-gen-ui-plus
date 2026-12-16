@@ -56,7 +56,7 @@ export function Row({ props }: { props: Props }) {
       }}
     >
       {children.map((child, idx) => (
-        <View key={`${child.key}:${idx}`} style={compact ? { width: "100%" } : { flex: 1, minWidth: 160 }}>
+        <View key={`${child.key}:${idx}`} style={compact ? { width: "100%", minWidth: 0 } : { flex: 1, minWidth: 160 }}>
           <RenderNode node={child} />
         </View>
       ))}
@@ -86,9 +86,19 @@ export function Grid({ props }: { props: Props }) {
   return (
     <View style={{ gap: compact ? 8 : 10 }}>
       {rows.map((row, rIdx) => (
-        <View key={rIdx} style={{ flexDirection: compact ? "column" : "row", gap: compact ? 8 : 10 }}>
+        <View
+          key={rIdx}
+          style={{
+            flexDirection: compact ? "column" : "row",
+            flexWrap: compact ? "nowrap" : "wrap",
+            gap: compact ? 8 : 10,
+          }}
+        >
           {row.map((child, cIdx) => (
-            <View key={`${child.key}:${cIdx}`} style={{ flex: 1 }}>
+            <View
+              key={`${child.key}:${cIdx}`}
+              style={compact ? { width: "100%", minWidth: 0 } : { flex: 1, minWidth: cols >= 3 ? 160 : 200 }}
+            >
               <RenderNode node={child} />
             </View>
           ))}
