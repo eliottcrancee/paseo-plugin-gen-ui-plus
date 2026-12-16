@@ -1,6 +1,6 @@
 {
   "name": "paseo-plugin-gen-ui-plus",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Interactive inline UI components, sandboxed mini-apps, MCP server and OAuth manager, and agent skills hub for Paseo.",
   "keywords": [
     "paseo",
