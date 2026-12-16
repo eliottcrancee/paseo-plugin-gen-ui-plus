@@ -310,6 +310,45 @@ export async function buildContextInspectionReport(
 }
 
 /** Formats the inspection report as a valid ```ui spec rendered inline in Paseo. */
+const MAX_INSPECTOR_SPEC_CHARS = 18_500;
+
+function trimPreviewForBudget(preview: string, maxChars: number, totalChars: number): string {
+  if (preview.length <= maxChars) return preview;
+  const suffix = `\n\n…[truncated: ${totalChars} chars total]`;
+  const keep = Math.max(80, maxChars - suffix.length);
+  return `${preview.slice(0, keep)}${suffix}`;
+}
+
+function buildDetailBlocksWithinBudget(sections: readonly ContextSection[], charBudget: number): string {
+  if (sections.length === 0 || charBudget < 200) return "";
+  const perSectionBase = Math.max(180, Math.floor(charBudget / sections.length));
+  let remaining = charBudget;
+  const blocks: string[] = [];
+
+  for (let i = 0; i < sections.length; i += 1) {
+    const s = sections[i]!;
+    const leftCount = sections.length - i;
+    const share = Math.max(180, Math.min(perSectionBase, Math.floor(remaining / leftCount)));
+    const header = `Details(${JSON.stringify(`${s.label} — ~${s.estTokens} tok (${s.chars} chars)`)}, [Code(`;
+    const footer = `, "markdown")])`;
+    const overhead = header.length + footer.length + 12;
+    let maxRaw = Math.max(80, Math.floor((share - overhead) * 0.85));
+    let candidate = `${header}${JSON.stringify(trimPreviewForBudget(s.preview, maxRaw, s.chars))}${footer}`;
+
+    // Shrink if JSON escaping (quotes, newlines, backslashes) expanded the string past the share.
+    while (candidate.length > share && maxRaw > 80) {
+      maxRaw = Math.max(80, Math.floor(maxRaw * 0.7));
+      candidate = `${header}${JSON.stringify(trimPreviewForBudget(s.preview, maxRaw, s.chars))}${footer}`;
+    }
+
+    if (remaining - candidate.length < 0 && blocks.length > 0) break;
+    blocks.push(candidate);
+    remaining -= candidate.length + 6;
+  }
+
+  return blocks.join(",\n    ");
+}
+
 export function buildContextInspectorSpec(report: ContextInspectionReport): string {
   const sorted = [...report.sections].sort((a, b) => b.estTokens - a.estTokens);
   const topChart = sorted.slice(0, 10);
@@ -324,14 +363,6 @@ export function buildContextInspectorSpec(report: ContextInspectionReport): stri
     report.mcpServers.length > 0
       ? report.mcpServers.map((m) => `${m.name} (${m.type})`).join(", ")
       : "None captured";
-
-  const detailBlocks = sorted
-    .slice(0, 12)
-    .map(
-      (s) =>
-        `Details(${JSON.stringify(`${s.label} — ~${s.estTokens} tok (${s.chars} chars)`)}, [Code(${JSON.stringify(s.preview)}, "markdown")])`,
-    )
-    .join(",\n    ");
 
   const metrics = [
     `Metric("Provider", ${JSON.stringify(report.provider)})`,
@@ -360,9 +391,15 @@ export function buildContextInspectorSpec(report: ContextInspectionReport): stri
     children.push(`Callout(${JSON.stringify(note)}, tone: "info")`);
   }
 
+  const cardPrefix = `Card(${JSON.stringify(`Initial Context Inspector (${report.provider}${report.model ? ` · ${report.model}` : ""})`)}, [\n  `;
+  const cardSuffix = `\n])`;
+  const baseLength = cardPrefix.length + children.join(",\n  ").length + cardSuffix.length + 32;
+  const detailBudget = MAX_INSPECTOR_SPEC_CHARS - baseLength;
+  const detailBlocks = buildDetailBlocksWithinBudget(sorted.slice(0, 12), detailBudget);
+
   if (detailBlocks) {
     children.push(`Stack([\n    ${detailBlocks}\n  ])`);
   }
 
-  return `Card(${JSON.stringify(`Initial Context Inspector (${report.provider}${report.model ? ` · ${report.model}` : ""})`)}, [\n  ${children.join(",\n  ")}\n])`;
+  return `${cardPrefix}${children.join(",\n  ")}${cardSuffix}`;
 }
