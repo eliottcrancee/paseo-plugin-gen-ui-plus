@@ -483,6 +483,37 @@ export const mcpInspectToolsRpc = defineRpc({
   ]),
 });
 
+export const genuiSettingsValuesSchema = z.object({
+  autoInstructions: z.boolean(),
+  instructionMode: z.enum(["mcp", "full"]),
+  webLookups: z.boolean(),
+  extraFolders: z.string(),
+  customMcpServersJson: z.string(),
+  disabledMcpServers: z.array(z.string()),
+});
+
+export const settingsBackupReadRpc = defineRpc({
+  name: "genui.settings_backup_read",
+  input: z.object({}),
+  output: z.object({
+    exists: z.boolean(),
+    savedAt: z.number().nullable(),
+    path: z.string(),
+    values: genuiSettingsValuesSchema.nullable(),
+  }),
+});
+
+export const settingsBackupSaveRpc = defineRpc({
+  name: "genui.settings_backup_save",
+  input: z.object({
+    values: genuiSettingsValuesSchema,
+  }),
+  output: z.object({
+    savedAt: z.number(),
+    path: z.string(),
+  }),
+});
+
 export const genuiBlockDataSchema = z.object({
   language: z.enum(["ui", "app"]),
   code: z.string(),

@@ -16,6 +16,40 @@ export const genuiSettings = defineSettings({
   }),
 });
 
+export type GenUiSettingsValues = z.output<typeof genuiSettings.schema>;
+
+export function parseSettingsImportJson(
+  raw: string,
+): { readonly ok: true; readonly values: GenUiSettingsValues; readonly savedAt: number | null } | { readonly ok: false; readonly error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "JSON input is empty." };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    return { ok: false, error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: "Expected a JSON object." };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const candidate =
+    typeof record.values === "object" && record.values !== null && !Array.isArray(record.values)
+      ? record.values
+      : record;
+
+  const validated = genuiSettings.schema.safeParse(candidate);
+  if (!validated.success) {
+    return { ok: false, error: validated.error.issues[0]?.message ?? "Invalid settings schema." };
+  }
+
+  const savedAt = typeof record.savedAt === "number" && Number.isFinite(record.savedAt) ? record.savedAt : null;
+  return { ok: true, values: validated.data, savedAt };
+}
+
 export function parseFolders(value: string): string[] {
   return value
     .split(/[,\n]/)

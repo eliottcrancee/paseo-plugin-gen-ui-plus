@@ -34,6 +34,8 @@ import {
   projectPullRequestRpc,
   projectThreadsRpc,
   renderMarkdownRpc,
+  settingsBackupReadRpc,
+  settingsBackupSaveRpc,
   sketchFontRpc,
   skillReposAddRpc,
   skillReposListRpc,
@@ -101,6 +103,12 @@ import { createWebLookups } from "./server/web/lookups";
 import { runWebFetch, runWebSearch } from "./server/web/research";
 import { checkPluginUpdate } from "./server/plugin-updates";
 import {
+  DEFAULT_SETTINGS_BACKUP_PATH,
+  maybeAutoBackupOnStartup,
+  readSettingsBackup,
+  writeSettingsBackup,
+} from "./server/settings-backup";
+import {
   addSkillRepo,
   deleteLocalSkill,
   listInstalledSkills,
@@ -135,12 +143,22 @@ export default function contribute(server: PluginServerContext) {
     webLookupsEnabled = state.values.webLookups;
     extraFoldersList = parseFolders(state.values.extraFolders);
     setExtraLoadFolders(extraFoldersList);
+    try {
+      maybeAutoBackupOnStartup(state.values);
+    } catch {
+      // Best-effort backup mirror
+    }
   });
   const unsubscribeSettings = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     webLookupsEnabled = state.values.webLookups;
     extraFoldersList = parseFolders(state.values.extraFolders);
     setExtraLoadFolders(extraFoldersList);
+    try {
+      writeSettingsBackup(state.values);
+    } catch {
+      // Best-effort backup mirror
+    }
   });
 
   const web = createWebLookups(
@@ -648,6 +666,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(skillReposToggleModeRpc, ({ id }) => toggleSkillRepoMode(id));
 
   server.handle(pluginUpdateCheckRpc, ({ force }) => checkPluginUpdate(Boolean(force)));
+  server.handle(settingsBackupReadRpc, () => readSettingsBackup());
+  server.handle(settingsBackupSaveRpc, ({ values }) => {
+    const stored = writeSettingsBackup(values);
+    return { savedAt: stored.savedAt, path: DEFAULT_SETTINGS_BACKUP_PATH };
+  });
 
   return () => {
     unsubscribeSettings();

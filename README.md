@@ -115,7 +115,7 @@ Card("API Latency", [
 - **Confined file & skill access**: `Load()`, `Snippet()`, `Image()`, and `Audio()` resolve `realpath` with `O_NOFOLLOW` and only read inside the agent's workspace, thread storage (`/tmp/opencode/genui-storage/<agentId>`), `/tmp` (excluding other agents' storage), or extra folders configured in settings. Skill writes and deletes enforce strict subdirectory confinement and symlink checks.
 - **SSRF & redirect protection**: Web lookups and OAuth metadata discovery verify public DNS addresses and reject private/link-local IPs; OAuth token exchange, refresh, dynamic client registration, and HTTP MCP inspection all reject `3xx` redirects so credentials and custom headers are never forwarded across origins.
 - **Package-runner confirmation**: Before **Inspect** or **Inspect tokens** starts a stdio package runner (`npx`, `pnpx`, `bunx`, `uvx`, `pipx`, `deno run`, `go run`), a confirmation modal shows the command, package, and registry source.
-- **Local daemon files**: Custom MCP OAuth tokens are stored locally in `~/.paseo/genui-mcp-oauth.json` (mode `0600`); lazy skills and Git skill libraries live under `~/.paseo/genui-lazy-skills` and `~/.paseo/genui-skill-repos`.
+- **Local daemon files**: Custom MCP OAuth tokens are stored locally in `~/.paseo/genui-mcp-oauth.json` (mode `0600`), plugin preferences + custom MCP server configs are mirrored to `~/.paseo/genui-settings-backup.json` (mode `0600`) with one-click Restore / Export / Import in Settings, and lazy skills or Git skill libraries live under `~/.paseo/genui-lazy-skills` and `~/.paseo/genui-skill-repos`.
 
 ## Development
 
