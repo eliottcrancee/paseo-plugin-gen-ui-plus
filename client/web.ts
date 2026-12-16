@@ -343,6 +343,7 @@ export function createSandboxedIframeController(
   const iframe = web.document.createElement("iframe");
   iframe.title = "Interactive App";
   iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("allow", "autoplay");
   iframe.referrerPolicy = "no-referrer";
   iframe.style.width = "100%";
   iframe.style.height = `${options.height}px`;
