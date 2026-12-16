@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { checkSpec, renderReplyMarkdown } from "./shared/fallback";
@@ -183,7 +184,9 @@ export default function contribute(server: PluginServerContext) {
   const pendingInitByKey = new Map<string, CapturedAgentInit>();
   const initByAgentId = new Map<string, CapturedAgentInit>();
   const PENDING_TOKEN_TTL_MS = 30_000;
-  const pendingTokensByKey = new Map<string, { token: string; at: number }[]>();
+  const BIND_ID_ENV_KEY = "GENUI_MCP_BIND_ID";
+  const pendingTokenByBindId = new Map<string, { token: string; key: string; at: number }>();
+  const pendingTokensByKey = new Map<string, { token: string; bindId: string; at: number }[]>();
   const initKey = (provider: string, cwd: string) => `${provider.toLowerCase()}:${cwd}`;
   const rememberInit = (config: Parameters<typeof snapshotAgentCreate>[0]) => {
     const snap = snapshotAgentCreate(config);
@@ -193,29 +196,72 @@ export default function contribute(server: PluginServerContext) {
       if (oldest !== undefined) pendingInitByKey.delete(oldest);
     }
   };
-  const queuePendingToken = (provider: string, cwd: string, token: string) => {
+  const queuePendingToken = (provider: string, cwd: string, token: string): string => {
     const key = initKey(provider, cwd);
     const now = Date.now();
-    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
-    queue.push({ token, at: now });
-    if (queue.length > 32) queue.shift();
-    pendingTokensByKey.set(key, queue);
-  };
-  const bindPendingToken = (bridge: McpBridgeHandle, agentId: string, provider: string, cwd: string) => {
-    const key = initKey(provider, cwd);
-    const now = Date.now();
-    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
-    const next = queue.shift();
-    if (queue.length === 0) pendingTokensByKey.delete(key);
-    else pendingTokensByKey.set(key, queue);
-    if (next) {
-      bridge.bindCredential(next.token, {
-        agentId,
-        cwd,
-        storageDir: agentStorageDir(agentId),
-        kind: "agent",
-      });
+    const bindId = randomBytes(12).toString("hex");
+    for (const [id, entry] of pendingTokenByBindId.entries()) {
+      if (now - entry.at >= PENDING_TOKEN_TTL_MS) pendingTokenByBindId.delete(id);
     }
+    pendingTokenByBindId.set(bindId, { token, key, at: now });
+    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
+    queue.push({ token, bindId, at: now });
+    if (queue.length > 32) {
+      const dropped = queue.shift();
+      if (dropped) pendingTokenByBindId.delete(dropped.bindId);
+    }
+    pendingTokensByKey.set(key, queue);
+    return bindId;
+  };
+  const bindPendingToken = (
+    bridge: McpBridgeHandle,
+    agentId: string,
+    provider: string,
+    cwd: string,
+    bindId?: string,
+  ) => {
+    const now = Date.now();
+    // 1. Exact deterministic match via GENUI_MCP_BIND_ID (safe under concurrent creates in the same workspace).
+    if (bindId) {
+      const exact = pendingTokenByBindId.get(bindId);
+      pendingTokenByBindId.delete(bindId);
+      if (exact && now - exact.at < PENDING_TOKEN_TTL_MS) {
+        const queue = (pendingTokensByKey.get(exact.key) ?? []).filter(
+          (entry) => entry.bindId !== bindId && now - entry.at < PENDING_TOKEN_TTL_MS,
+        );
+        if (queue.length === 0) pendingTokensByKey.delete(exact.key);
+        else pendingTokensByKey.set(exact.key, queue);
+        bridge.bindCredential(exact.token, {
+          agentId,
+          cwd,
+          storageDir: agentStorageDir(agentId),
+          kind: "agent",
+        });
+        return;
+      }
+    }
+
+    // 2. Fallback when bindId is unavailable: only bind if there is a single unambiguous in-flight create.
+    const key = initKey(provider, cwd);
+    const queue = (pendingTokensByKey.get(key) ?? []).filter((entry) => now - entry.at < PENDING_TOKEN_TTL_MS);
+    if (queue.length === 0) {
+      pendingTokensByKey.delete(key);
+      return;
+    }
+    if (queue.length > 1) {
+      // Never guess across concurrent creates in the same workspace; session token still carries exact storageDir.
+      pendingTokensByKey.set(key, queue);
+      return;
+    }
+    const only = queue[0]!;
+    pendingTokensByKey.delete(key);
+    pendingTokenByBindId.delete(only.bindId);
+    bridge.bindCredential(only.token, {
+      agentId,
+      cwd,
+      storageDir: agentStorageDir(agentId),
+      kind: "agent",
+    });
   };
 
   const unsubscribeCreated = server.on("agent.created", ({ agent }) => {
@@ -302,6 +348,7 @@ export default function contribute(server: PluginServerContext) {
 
       let nextMcpServers = mergeCustomMcp(request.config.mcpServers);
       let nextToolPolicy = request.config.toolPolicy;
+      let nextEnv = request.env;
 
       if (!nextMcpServers?.[GENUI_MCP_SERVER_NAME]) {
         try {
@@ -311,7 +358,11 @@ export default function contribute(server: PluginServerContext) {
             storageDir: null,
             kind: "agent",
           });
-          queuePendingToken(request.config.provider, request.config.cwd, token);
+          const bindId = queuePendingToken(request.config.provider, request.config.cwd, token);
+          nextEnv = {
+            ...request.env,
+            [BIND_ID_ENV_KEY]: bindId,
+          };
           nextMcpServers = {
             ...nextMcpServers,
             [GENUI_MCP_SERVER_NAME]: buildMcpServerConfig(bridge, token),
@@ -361,6 +412,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         ...request,
         config: finalConfig,
+        ...(nextEnv ? { env: nextEnv } : {}),
       };
     }
 
@@ -385,11 +437,13 @@ export default function contribute(server: PluginServerContext) {
   server.before("agent.session_open", async ({ request }) => {
     const storageDir = agentStorageDir(request.agentId);
     await mkdir(storageDir, { recursive: true }).catch(() => undefined);
+    const bindId = request.env[BIND_ID_ENV_KEY];
     const env: Record<string, string> = {
       ...request.env,
       BB_THREAD_STORAGE: storageDir,
       PASEO_THREAD_STORAGE: storageDir,
     };
+    delete env[BIND_ID_ENV_KEY];
 
     const current = await settings.read();
     const mcpEnabled =
@@ -398,7 +452,9 @@ export default function contribute(server: PluginServerContext) {
     if (mcpEnabled || bridgePromise !== null) {
       try {
         const bridge = await ensureMcpBridge();
-        bindPendingToken(bridge, request.agentId, request.provider, request.cwd);
+        bindPendingToken(bridge, request.agentId, request.provider, request.cwd, bindId);
+        // Rotate any prior session token for this agent so only one session credential is active.
+        bridge.revokeAgent(request.agentId, "session");
         const sessionToken = bridge.issueCredential({
           agentId: request.agentId,
           cwd: request.cwd,

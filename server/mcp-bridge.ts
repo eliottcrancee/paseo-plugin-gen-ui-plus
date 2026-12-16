@@ -101,7 +101,8 @@ function loadPersistedGrants(file: string | null): Map<string, StoredCredential>
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       if (typeof rec.hash !== "string" || !/^[a-f0-9]{64}$/.test(rec.hash)) continue;
-      const kind: McpCredentialKind = rec.kind === "session" ? "session" : "agent";
+      if (rec.kind === "session") continue;
+      const kind: McpCredentialKind = "agent";
       const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now();
       map.set(rec.hash, {
         hash: rec.hash,
@@ -127,8 +128,10 @@ function persistGrants(file: string | null, credentials: ReadonlyMap<string, Sto
   if (file === null) return;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    // Persists ONLY SHA-256 digests and daemon-assigned scopes — never raw tokens.
-    writeFileSync(file, JSON.stringify([...credentials.values()]), { encoding: "utf8", mode: 0o600 });
+    // Persists ONLY SHA-256 digests of long-lived "agent" credentials — never raw tokens,
+    // and never ephemeral "session" credentials (which are invalidated on daemon restart).
+    const persistent = [...credentials.values()].filter((entry) => entry.kind === "agent");
+    writeFileSync(file, JSON.stringify(persistent), { encoding: "utf8", mode: 0o600 });
   } catch {
     // Best-effort persistence across daemon restarts
   }
@@ -230,11 +233,18 @@ export async function startMcpBridge(
     const hash = hashToken(token);
     const existing = credentials.get(hash);
     if (!existing) return false;
+    const nextAgentId = normalizeOptionalId(scope.agentId);
+    const nextCwd = normalizeOptionalPath(scope.cwd);
+    const nextStorageDir = normalizeOptionalPath(scope.storageDir);
+    // Bind-once immutability: never re-point a credential already bound to a different agent, workspace, or storage.
+    if (existing.agentId !== null && nextAgentId !== null && existing.agentId !== nextAgentId) return false;
+    if (existing.cwd !== null && nextCwd !== null && existing.cwd !== nextCwd) return false;
+    if (existing.storageDir !== null && nextStorageDir !== null && existing.storageDir !== nextStorageDir) return false;
     credentials.set(hash, {
       hash,
-      agentId: normalizeOptionalId(scope.agentId) ?? existing.agentId,
-      cwd: normalizeOptionalPath(scope.cwd) ?? existing.cwd,
-      storageDir: normalizeOptionalPath(scope.storageDir) ?? existing.storageDir,
+      agentId: existing.agentId ?? nextAgentId,
+      cwd: existing.cwd ?? nextCwd,
+      storageDir: existing.storageDir ?? nextStorageDir,
       kind: scope.kind ?? existing.kind,
       createdAt: existing.createdAt,
     });

@@ -262,6 +262,10 @@ describe("startMcpBridge credential scoping", () => {
 
     // Once agent.created / agent.session_open binds agentId + storageDir, it succeeds.
     expect(bridge.bindCredential(agentToken, { agentId: "agent-1", cwd: ws, storageDir: storage })).toBe(true);
+    // Bind-once immutability: cannot rebind an already-bound credential to another agent or storage.
+    expect(bridge.bindCredential(agentToken, { agentId: "agent-2", cwd: ws, storageDir: storage })).toBe(false);
+    expect(bridge.bindCredential(agentToken, { agentId: "agent-1", cwd: makeTempDir("genui-other-ws-"), storageDir: storage })).toBe(false);
+    expect(bridge.bindCredential(agentToken, { agentId: "agent-1", cwd: ws, storageDir: makeTempDir("genui-other-store-") })).toBe(false);
     const afterBind = await postRpc(
       bridge.url,
       {
@@ -306,6 +310,12 @@ describe("startMcpBridge credential scoping", () => {
     bridges.push(bridge1);
 
     const token = bridge1.issueCredential({ agentId: "agent-reload", cwd: ws, storageDir: null, kind: "agent" });
+    const ephemeralSessionToken = bridge1.issueCredential({
+      agentId: "agent-reload",
+      cwd: ws,
+      storageDir: null,
+      kind: "session",
+    });
 
     // Discovery file has ONLY url and pid — no token.
     expect(bridge1.discoveryFile).toBe(path.join(runtimeDir, "genui-mcp.json"));
@@ -315,9 +325,11 @@ describe("startMcpBridge credential scoping", () => {
     expect(discovery.token).toBeUndefined();
     expect(discoveryRaw).not.toContain(token);
 
-    // Grants file stores only SHA-256 hash — never the raw token.
+    // Grants file stores only SHA-256 hash of long-lived "agent" credentials — never raw tokens or "session" entries.
     const grantsRaw = readFileSync(path.join(runtimeDir, "genui-mcp-grants.json"), "utf8");
     expect(grantsRaw).not.toContain(token);
+    expect(grantsRaw).not.toContain(ephemeralSessionToken);
+    expect(grantsRaw).not.toContain('"session"');
 
     // Config does not pass GENUI_AGENT_CWD or X-Genui-Cwd.
     const cfg = buildMcpServerConfig(bridge1, token);
@@ -351,6 +363,14 @@ describe("startMcpBridge credential scoping", () => {
     const result = check.json.result as { isError?: boolean; content: { text: string }[] };
     expect(result.isError).toBe(false);
     expect(result.content[0]?.text).toContain("survived-reload");
+
+    // Ephemeral session tokens are NOT persisted across bridge restarts.
+    const staleSession = await postRpc(
+      bridge2.url,
+      { jsonrpc: "2.0", id: 2, method: "ping" },
+      { Authorization: `Bearer ${ephemeralSessionToken}` },
+    );
+    expect(staleSession.status).toBe(401);
   });
 
   it("stdio shim prefers GENUI_MCP_SESSION_TOKEN and forwards requests using daemon-bound scope", async () => {
