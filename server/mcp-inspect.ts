@@ -96,8 +96,16 @@ async function postMcpRpc(
       ...headers,
     },
     body: JSON.stringify(body),
+    redirect: "manual",
     signal,
   });
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location");
+    return {
+      ok: false,
+      error: `Refused redirect (${res.status})${location ? ` to ${location}` : ""} during MCP inspection.`,
+    };
+  }
   const text = await res.text();
   if (text.length > MAX_INSPECT_BYTES) {
     return { ok: false, error: `MCP response exceeded ${MAX_INSPECT_BYTES}-byte limit.` };
@@ -170,6 +178,7 @@ async function inspectHttpMcpServer(
         ...headers,
       },
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      redirect: "manual",
       signal: controller.signal,
     }).catch(() => undefined);
 

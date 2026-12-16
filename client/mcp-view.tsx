@@ -1,10 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc, useSettings } from "@getpaseo/plugin/client";
-import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
+import { copyText, Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import type { McpServerConfig } from "@getpaseo/protocol/agent-types";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { detectPackageRunner, type PackageRunnerWarning } from "../shared/logic/mcp-package-runner";
 import {
   mcpInspectToolsRpc,
   mcpOAuthLogoutRpc,
@@ -73,6 +74,11 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
   const [inspections, setInspections] = useState<Record<string, InspectState>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [inspectingAll, setInspectingAll] = useState(false);
+  const [pendingInspectConfirm, setPendingInspectConfirm] = useState<{
+    readonly targets: readonly string[];
+    readonly warnings: readonly PackageRunnerWarning[];
+    readonly isAll: boolean;
+  } | null>(null);
 
   // Raw JSON editor state
   const [showJson, setShowJson] = useState(false);
@@ -300,7 +306,7 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     setShowAdd(true);
   };
 
-  const inspectOneServer = async (serverName: string) => {
+  const runInspectOne = async (serverName: string) => {
     setInspections((cur) => ({ ...cur, [serverName]: { status: "loading" } }));
     try {
       const res = await inspectTools({ serverName });
@@ -325,17 +331,39 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
     }
   };
 
-  const inspectAllServers = async () => {
-    setInspectingAll(true);
+  const runInspectTargets = async (targets: readonly string[], isAll: boolean) => {
+    if (targets.length === 0) return;
+    if (isAll) setInspectingAll(true);
     try {
-      const targets = [
-        ...(values.autoInstructions && values.instructionMode === "mcp" ? ["genui"] : []),
-        ...entries.filter(([n]) => !disabledSet.has(n)).map(([n]) => n),
-      ];
-      await Promise.all(targets.map((targetName) => inspectOneServer(targetName)));
+      await Promise.all(targets.map((targetName) => runInspectOne(targetName)));
     } finally {
-      setInspectingAll(false);
+      if (isAll) setInspectingAll(false);
     }
+  };
+
+  const inspectOneServer = (serverName: string) => {
+    const cfg = savedParsed.ok ? savedParsed.servers[serverName] : undefined;
+    const warning = detectPackageRunner(serverName, cfg);
+    if (warning) {
+      setPendingInspectConfirm({ targets: [serverName], warnings: [warning], isAll: false });
+      return;
+    }
+    void runInspectOne(serverName);
+  };
+
+  const inspectAllServers = () => {
+    const targets = [
+      ...(values.autoInstructions && values.instructionMode === "mcp" ? ["genui"] : []),
+      ...entries.filter(([n]) => !disabledSet.has(n)).map(([n]) => n),
+    ];
+    const warnings = targets
+      .map((targetName) => detectPackageRunner(targetName, savedParsed.ok ? savedParsed.servers[targetName] : undefined))
+      .filter((w): w is PackageRunnerWarning => w !== null);
+    if (warnings.length > 0) {
+      setPendingInspectConfirm({ targets, warnings, isAll: true });
+      return;
+    }
+    void runInspectTargets(targets, true);
   };
 
   const saveServer = () => {
@@ -1243,6 +1271,116 @@ export function McpServersView({ theme }: { theme: PluginTheme }) {
           </View>
         ) : null}
       </View>
+
+      {pendingInspectConfirm ? (
+        <Modal
+          title="Confirm package runner download"
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) setPendingInspectConfirm(null);
+          }}
+        >
+          <Modal.Content>
+            <View style={{ gap: 12 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
+                {pendingInspectConfirm.warnings.length === 1
+                  ? "Inspecting this MCP server starts a package runner on the daemon host that can download and execute a package if it is not already cached. Declining leaves it uninstalled."
+                  : "Inspecting all enabled MCP servers will start package runners on the daemon host that can download and execute packages if they are not already cached. Declining leaves them uninstalled."}
+              </Text>
+
+              <View style={{ gap: 8 }}>
+                {pendingInspectConfirm.warnings.map((w) => (
+                  <View
+                    key={w.serverName}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: theme.colors.border,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+                      {w.serverName} ({w.runner})
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      Package: <Text style={{ color: theme.colors.foreground }}>{w.packageSpec}</Text>
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                      Source: <Text style={{ color: theme.colors.foreground }}>{w.registry}</Text>
+                    </Text>
+                    <Text
+                      selectable
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}
+                    >
+                      {w.commandLine}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+
+              <View style={{ flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: 8 }}>
+                <Pressable
+                  onPress={() => setPendingInspectConfirm(null)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 7,
+                    backgroundColor: theme.colors.surface1,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+                    Cancel
+                  </Text>
+                </Pressable>
+                {pendingInspectConfirm.isAll &&
+                pendingInspectConfirm.targets.length > pendingInspectConfirm.warnings.length ? (
+                  <Pressable
+                    onPress={() => {
+                      const warnedNames = new Set(pendingInspectConfirm.warnings.map((w) => w.serverName));
+                      const safeTargets = pendingInspectConfirm.targets.filter((t) => !warnedNames.has(t));
+                      setPendingInspectConfirm(null);
+                      void runInspectTargets(safeTargets, true);
+                    }}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: 7,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: theme.colors.border,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+                      Skip package runners
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  onPress={() => {
+                    const { targets, isAll } = pendingInspectConfirm;
+                    setPendingInspectConfirm(null);
+                    void runInspectTargets(targets, isAll);
+                  }}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 7,
+                    borderRadius: 7,
+                    backgroundColor: theme.colors.accent,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+                    Confirm & run
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
     </ScrollView>
   );
 }
