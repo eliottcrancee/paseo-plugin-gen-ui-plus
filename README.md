@@ -1,31 +1,35 @@
 # Gen-UI Plus for Paseo
 
-**All-in-one Generative UI, MCP Server Manager, and Agent Skills Hub for Paseo — 89 interactive inline components, OAuth 2.1 + token-cost MCP management, lazy/eager skills, and 1-click Markdown/CSV export.**
+![Gen-UI Plus](assets/presentation.png)
+
+**All-in-one Generative UI, MCP Server Manager, and Agent Skills Hub for Paseo — 89 interactive inline components, sandboxed mini-apps, OAuth 2.1 + token-cost MCP management, lazy/eager skills, and 1-click Markdown/CSV export.**
 
 ## Highlights
 
-- **89 inline UI components (10 groups, 181 gallery examples)**: Agents write ```` ```ui ```` and ```` ```app ```` blocks that compile and render live as replies stream — charts, diagrams, maps, audio players, tables, plans, forms, diffs, and sandboxed mini-apps.
+- **89 inline UI components (10 groups, 181 gallery examples)**: Agents write ```` ```ui ```` and ```` ```app ```` blocks that compile and render live as replies stream — charts, diagrams, responsive maps, audio players, native LaTeX math, tables, plans, forms, diffs, and sandboxed HTML/CSS/JS mini-apps (with Web Audio and dynamic auto-sizing).
 - **1-click export on every block**: Copy any rendered block as **Markdown** (reflecting your current slider, toggle, and table edits) or export `Table`, `EditableTable`, and `Chart` data as **CSV**.
-- **On-demand `genui` MCP server (~88% less upfront context)**: New agents receive a compact skill plus an 8-tool local MCP server (`genui_guide`, `genui_list_components`, `genui_examples`, `genui_check_ui`, `web_search`, `web_fetch`, `skills_search`, `skills_read`) instead of dumping the full component manual into every system prompt.
+- **On-demand `genui` MCP server (~88% less upfront context)**: New agents receive a compact skill plus an 8-tool local MCP server (`genui_guide`, `genui_list_components`, `genui_examples`, `genui_check_ui`, `web_search`, `web_fetch`, `skills_search`, `skills_read`) with read-only MCP annotations and per-agent daemon-bound credentials.
 - **MCP Servers Hub (OAuth 2.1 + Static OAuth + Token Inspector)**:
   - Add, edit, toggle, or remove custom `http`, `sse`, and `stdio` MCP servers once at the Paseo level (with `${ENV_VAR}` expansion) so they follow you across **Pi**, **OpenCode**, **Claude Code**, and **Codex**.
   - Built-in **OAuth 2.1 + PKCE + Dynamic Client Registration** sign-in, plus a **Static OAuth client** form (`clientId`, `clientSecret`, `127.0.0.1` / `localhost` callback host, port, path, scope, and 1-click Redirect URI copy) for servers without DCR such as Snowflake or Microsoft Entra ID.
-  - **MCP token cost control**: Click **Inspect** or **Inspect tokens** to query `tools/list` on any server and see its tool count, total token footprint, and per-tool schema cost.
+  - **MCP token cost control**: Click **Inspect** or **Inspect tokens** to query `tools/list` on any server and see its tool count, total token footprint, and per-tool schema cost (with explicit confirmation before starting package runners like `npx` or `uvx`).
 - **Agent Skills Hub & Composer Pill**:
   - Browse, create, edit, and delete local skills, or install and update **Git skill libraries**.
   - Switch any skill or Git library between **Lazy (MCP on-demand)** (zero upfront prompt tokens) and **Eager** (`~/.agents/skills`), with per-skill token estimates.
   - Quick **Skills** pill right above every agent's composer.
-- **Interactive, theme-aware SVG charts**: All 8 chart types (`bar`, `line`, `area`, `pie`/`donut`, `scatter`, `radar`, `funnel`, `heatmap`) with hover tooltips, responsive multi-column sizing, flicker-free streaming, and advanced per-series styling.
+- **Interactive SVG charts with a 10-color palette**: All 8 chart types (`bar`, `line`, `area`, `pie`/`donut`, `scatter`, `radar`, `funnel`, `heatmap`) with a high-contrast 10-color categorical palette (legible in both light and dark themes), hover tooltips, responsive multi-column sizing, flicker-free streaming, and advanced per-series styling.
 - **Context Inspector & Update Changelog**: Run `/genui-context` to inspect the initial context sent to an agent without spending a turn, and view commit-by-commit changelogs whenever a plugin update is available.
 - **Cross-platform & reload-resilient**: Works on macOS, Linux, Windows, web, and mobile (native fallbacks where iframes aren't available), with SSRF-protected web lookups and confined file reads.
 
 ## Install
 
+Install from the [Paseo Plugin Registry](https://paseo.sh/plugins/eliottcrancee/gen-ui-plus):
+
 ```bash
-paseo plugin add git:eliottcrancee/paseo-plugin-gen-ui-plus
+paseo plugin add eliottcrancee/gen-ui-plus
 ```
 
-Or install from the Paseo app (**Settings → Plugins → Add from Git**) using `eliottcrancee/paseo-plugin-gen-ui-plus`, or from a local clone with `paseo plugin install .`.
+Or install directly from Git (`paseo plugin add git:eliottcrancee/paseo-plugin-gen-ui-plus`), from the Paseo app (**Settings → Plugins**), or from a local clone with `paseo plugin install .`.
 
 Requires **Paseo 0.13.0** or later.
 
@@ -88,7 +92,7 @@ Card("API Latency", [
 | Group | Components |
 | --- | --- |
 | **Layout** | `Card` · `Row` · `Stack` · `Grid` · `Tabs` · `Details` · `Divider` · `Carousel` |
-| **Content** | `Text` · `Callout` · `Draft` · `Metric` · `Badge` · `Icon` · `KeyValue` · `Image` · `File` · `Entity` · `Sources` · `List` |
+| **Content** | `Text` · `Math` · `Callout` · `Draft` · `Metric` · `Badge` · `Icon` · `KeyValue` · `Image` · `File` · `Entity` · `Sources` · `List` |
 | **Data** | `Table` · `Chart` · `Sparkline` · `Progress` · `Gauge` · `SegmentedBar` · `Steps` · `Timeline` · `Calendar` · `CalendarHeatmap` · `Tree` · `Code` · `Snippet` · `Diff` · `Diagram` |
 | **Media** | `ImageSearch` · `Gallery` · `Audio` · `Map` · `Hotspots` |
 | **Inputs** | `Slider` · `Stepper` · `Toggle` · `Choice` · `Radio` · `Select` · `Checklist` · `ListEditor` · `Input` · `TextArea` · `DateInput` · `Rating` · `OptionCards` · `Swatches` · `EditableTable` · `Button` · `Form` · `FollowUps` |
@@ -107,8 +111,10 @@ Card("API Latency", [
 
 ## Security & local storage
 
-- **Confined file reads**: `Load()`, `Snippet()`, `Image()`, and `Audio()` resolve `realpath` with `O_NOFOLLOW` and only read inside the agent's workspace, thread storage (`/tmp/opencode/genui-storage/<agentId>`), `/tmp`, or extra folders configured in settings.
-- **SSRF protection**: Web lookups and OAuth metadata discovery reject non-HTTPS and private/link-local IP addresses.
+- **Per-agent scoped MCP bridge**: Each agent/session receives a unique daemon-bound bearer token tied to its assigned workspace and thread storage; caller-supplied scope headers are ignored, session tokens stay in memory only, and credentials are revoked on close/archive.
+- **Confined file & skill access**: `Load()`, `Snippet()`, `Image()`, and `Audio()` resolve `realpath` with `O_NOFOLLOW` and only read inside the agent's workspace, thread storage (`/tmp/opencode/genui-storage/<agentId>`), `/tmp` (excluding other agents' storage), or extra folders configured in settings. Skill writes and deletes enforce strict subdirectory confinement and symlink checks.
+- **SSRF & redirect protection**: Web lookups and OAuth metadata discovery verify public DNS addresses and reject private/link-local IPs; OAuth token exchange, refresh, dynamic client registration, and HTTP MCP inspection all reject `3xx` redirects so credentials and custom headers are never forwarded across origins.
+- **Package-runner confirmation**: Before **Inspect** or **Inspect tokens** starts a stdio package runner (`npx`, `pnpx`, `bunx`, `uvx`, `pipx`, `deno run`, `go run`), a confirmation modal shows the command, package, and registry source.
 - **Local daemon files**: Custom MCP OAuth tokens are stored locally in `~/.paseo/genui-mcp-oauth.json` (mode `0600`); lazy skills and Git skill libraries live under `~/.paseo/genui-lazy-skills` and `~/.paseo/genui-skill-repos`.
 
 ## Development

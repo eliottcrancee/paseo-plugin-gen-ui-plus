@@ -1,7 +1,7 @@
 {
   "id": "gen-ui-plus",
   "name": "Gen-UI Plus",
-  "description": "Agents answer with charts, diagrams, maps, plans and forms rendered inline in the chat.",
+  "description": "Interactive inline UI components, sandboxed mini-apps, MCP server and OAuth manager, and agent skills hub for Paseo.",
   "icon": "assets/icon.png",
   "media": [
     "assets/presentation.png",
