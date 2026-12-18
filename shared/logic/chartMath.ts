@@ -438,29 +438,78 @@ export function hexbinPoints(
 }
 
 export interface PredictionMetrics {
+  readonly r2: number;
   readonly rmse: number;
   readonly mae: number;
+  readonly nRmse: number | null;
+  readonly nMae: number | null;
   readonly bias: number;
 }
 
-/** Computes RMSE, MAE, and mean bias (mean(y - x)) for y_true vs y_pred scatter/hexbin plots. */
+/**
+ * Computes ML prediction metrics for y_true (x) vs y_pred (y):
+ * R², RMSE, MAE, nRMSE (= RMSE / std(x)), nMAE (= MAE / std(x)), and mean bias (mean(y - x)).
+ */
 export function predictionMetrics(points: readonly { readonly x: number; readonly y: number }[]): PredictionMetrics | null {
   if (points.length === 0) return null;
+  const n = points.length;
+  let sumX = 0;
   let sqErr = 0;
   let absErr = 0;
   let sumBias = 0;
   for (const p of points) {
+    sumX += p.x;
     const err = p.y - p.x;
     sqErr += err * err;
     absErr += Math.abs(err);
     sumBias += err;
   }
-  const n = points.length;
+  const meanX = sumX / n;
+  let ssTot = 0;
+  for (const p of points) {
+    ssTot += (p.x - meanX) ** 2;
+  }
+  const rmse = Math.sqrt(sqErr / n);
+  const mae = absErr / n;
+  const stdX = Math.sqrt(ssTot / n);
+  const r2 = ssTot > 0 ? 1 - sqErr / ssTot : 1;
   return {
-    rmse: Math.sqrt(sqErr / n),
-    mae: absErr / n,
+    r2,
+    rmse,
+    mae,
+    nRmse: stdX > 1e-12 ? rmse / stdX : null,
+    nMae: stdX > 1e-12 ? mae / stdX : null,
     bias: sumBias / n,
   };
+}
+
+const VIRIDIS_STOPS: readonly (readonly [number, number, number])[] = [
+  [68, 1, 84],     // #440154
+  [72, 36, 117],   // #482475
+  [65, 68, 135],   // #414487
+  [53, 95, 141],   // #355f8d
+  [42, 120, 142],  // #2a788e
+  [33, 145, 140],  // #21918c
+  [34, 168, 132],  // #22a884
+  [68, 191, 112],  // #44bf70
+  [122, 209, 81],  // #7ad151
+  [189, 223, 38],  // #bddf26
+  [253, 231, 37],  // #fde725
+];
+
+/** Perceptually uniform matplotlib Viridis colormap for t in [0, 1]. */
+export function viridisColor(t: number): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  const pos = clamped * (VIRIDIS_STOPS.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(VIRIDIS_STOPS.length - 1, lo + 1);
+  const f = pos - lo;
+  const a = VIRIDIS_STOPS[lo]!;
+  const b = VIRIDIS_STOPS[hi]!;
+  const r = Math.round(a[0] + (b[0] - a[0]) * f);
+  const g = Math.round(a[1] + (b[1] - a[1]) * f);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * f);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${bl.toString(16).padStart(2, "0")}`;
 }
 
 /** A number, or a string that is exactly one (`"2.5"`, `" 10 "`); else null. Scatter x values. */

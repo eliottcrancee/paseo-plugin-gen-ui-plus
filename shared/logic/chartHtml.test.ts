@@ -317,7 +317,7 @@ describe("chart html", () => {
     expect(html).not.toMatch(/NaN|undefined|Infinity/);
   });
 
-  it("renders ML scatter & hexbin with y=x identity line, OLS trendline, and RMSE/Bias metrics", () => {
+  it("renders ML scatter & hexbin with Viridis colorbar, y=x identity line, OLS trendline, and R2/nRMSE/nMAE/RMSE/MAE metrics", () => {
     const html = buildChartHtml(
       spec({
         type: "hexbin",
@@ -328,10 +328,14 @@ describe("chart html", () => {
       }),
     );
     expect(html).toContain("<polygon ");
+    expect(html).toContain('id="g-viridis"');
     expect(html).toContain("y = x");
-    expect(html).toContain("R² =");
-    expect(html).toContain("RMSE:");
-    expect(html).toContain("Bias:");
+    expect(html).toContain("regression");
+    expect(html).toContain("R2   ");
+    expect(html).toContain("nRMSE");
+    expect(html).toContain("nMAE ");
+    expect(html).toContain("RMSE ");
+    expect(html).toContain("MAE  ");
     expect(html).not.toMatch(/NaN|undefined|Infinity/);
   });
 

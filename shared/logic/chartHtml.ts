@@ -23,6 +23,7 @@ import {
   scatterPoints,
   selectTickIndices,
   stackSeries,
+  viridisColor,
   waterfallSteps,
   type FunnelStage,
   type Scale,
@@ -1137,25 +1138,44 @@ function hexPolygonPoints(cx: number, cy: number, r: number): string {
   return pts.join(" ");
 }
 
-/** Scatter, Bubble (3rd dim `sizes`), and Hexbin (2D density) with optional y=x identity line & OLS regression. */
+function metricToneColor(kind: "r2" | "nerr", v: number): string {
+  if (kind === "r2") {
+    if (v >= 0.85) return "#16a34a";
+    if (v >= 0.55) return "#ca8a04";
+    return "#b91c1c";
+  }
+  if (v <= 0.25) return "#16a34a";
+  if (v <= 0.45) return "#c2410c";
+  return "#991b1b";
+}
+
+function fmtMetric(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  return Math.abs(v) >= 100 ? v.toFixed(2) : v.toFixed(3);
+}
+
+/** Scatter, Bubble (3rd dim `sizes`), and Hexbin (matplotlib-style Viridis 2D density) with y=x & OLS regression. */
 function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string } {
-  const f = axisFrame(spec);
+  const isHexbin = spec.type === "hexbin";
+  const f = axisFrame(spec, isHexbin ? { right: 72 } : undefined);
   const xs = spec.labels.map((l, i) => numericValue(l) ?? i);
   const points = scatterPoints(xs, spec.series.map((s) => s.values));
   if (points.length === 0) return { svgMarkup: noDataSvg(spec), extraHtml: "" };
 
   const useXLog = spec.xScale === "log";
   const useYLog = spec.yScale === "log";
-  const sx = scaleFor(
-    points.map((p) => p.x),
-    !useXLog && !spec.identityLine,
-    { log: useXLog },
-  );
-  const sy = scaleFor(
-    points.map((p) => p.y),
-    false,
-    { min: spec.yMin, max: spec.yMax, log: useYLog },
-  );
+
+  // When identityLine is enabled (y_true vs y_pred), use a shared symmetric domain so y = x sits cleanly at 45°.
+  const shareDomain = spec.identityLine === true && !useXLog && !useYLog && spec.yMin === undefined && spec.yMax === undefined;
+  const allXs = points.map((p) => p.x);
+  const allYs = points.map((p) => p.y);
+  const sx = shareDomain
+    ? scaleFor([...allXs, ...allYs], false)
+    : scaleFor(allXs, !useXLog && !spec.identityLine, { log: useXLog });
+  const sy = shareDomain
+    ? sx
+    : scaleFor(allYs, false, { min: spec.yMin, max: spec.yMax, log: useYLog });
+
   const xpx = (v: number) => f.left + scaleRatio(v, sx) * f.plotW;
   const ypx = (v: number) => y(v, sy, f);
 
@@ -1165,7 +1185,7 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
     const px = xpx(t);
     if (showGrid) {
       parts.push(
-        `<line x1="${r2(px)}" y1="${f.top}" x2="${r2(px)}" y2="${f.top + f.plotH}" stroke="var(--border)" opacity="0.35"/>`,
+        `<line x1="${r2(px)}" y1="${f.top}" x2="${r2(px)}" y2="${f.top + f.plotH}" stroke="var(--border)" opacity="0.45"/>`,
       );
     }
     parts.push(
@@ -1187,38 +1207,53 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
   if (!useYLog && sy.min <= 0 && sy.max >= 0) {
     const axisY = ypx(0);
     parts.push(
-      `<line x1="${f.left}" y1="${r2(axisY)}" x2="${f.left + f.plotW}" y2="${r2(axisY)}" stroke="var(--border)" opacity="0.9"/>`,
+      `<line x1="${f.left}" y1="${r2(axisY)}" x2="${f.left + f.plotW}" y2="${r2(axisY)}" stroke="var(--border)" opacity="0.8"/>`,
     );
   }
 
-  // Clip plot region for hexes / diagonal / regression line
+  // Clip plot region + Viridis gradient definition for colorbar
   const clipId = "g-plot-clip";
+  const gradStops = isHexbin
+    ? `<linearGradient id="g-viridis" x1="0" y1="1" x2="0" y2="0">${[0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]
+        .map((t) => `<stop offset="${Math.round(t * 100)}%" stop-color="${viridisColor(t)}"/>`)
+        .join("")}</linearGradient>`
+    : "";
   parts.push(
-    `<defs><clipPath id="${clipId}"><rect x="${f.left}" y="${f.top}" width="${r2(f.plotW)}" height="${r2(f.plotH)}"/></clipPath></defs>`,
+    `<defs><clipPath id="${clipId}"><rect x="${f.left}" y="${f.top}" width="${r2(f.plotW)}" height="${r2(f.plotH)}"/></clipPath>${gradStops}</defs>`,
   );
 
-  // 1) Marks: hexbin OR bubble/scatter points
-  if (spec.type === "hexbin") {
-    const hexR = Math.max(8, Math.min(22, Math.round(Math.min(f.plotW, f.plotH) / Math.max(8, spec.bins ?? 14))));
+  // 1) Marks: matplotlib Viridis hexbin OR bubble/scatter points
+  let hexMaxCount = 1;
+  if (isHexbin) {
+    const defaultGrid = points.length > 300 ? 48 : points.length > 100 ? 36 : points.length > 40 ? 28 : 20;
+    const gridCount = spec.bins !== undefined && Number.isFinite(spec.bins) ? clamp(spec.bins, 6, 80) : defaultGrid;
+    const hexR = Math.max(3.2, Math.min(14, Math.min(f.plotW, f.plotH) / gridCount));
     const pxPoints = points.map((p) => ({ px: xpx(p.x), py: ypx(p.y), x: p.x, y: p.y }));
     const cells = hexbinPoints(pxPoints, hexR);
-    const maxCount = Math.max(1, ...cells.map((c) => c.count));
+    hexMaxCount = Math.max(1, ...cells.map((c) => c.count));
+    const useLogDensity = hexMaxCount >= 4;
+    const logMax = Math.log10(hexMaxCount);
     const hexParts: string[] = [];
     for (const c of cells) {
-      const ratio = c.count / maxCount;
-      const op = 0.18 + ratio * 0.82;
+      const t =
+        hexMaxCount <= 1
+          ? 0.25
+          : useLogDensity
+            ? Math.log10(Math.max(1, c.count)) / logMax
+            : (c.count - 1) / (hexMaxCount - 1);
+      const col = viridisColor(t);
       const tip = tipAttrs(
         `x ≈ ${formatNumber(Number(c.meanX.toPrecision(3)))}, y ≈ ${formatNumber(Number(c.meanY.toPrecision(3)))}`,
         "Density",
         `${c.count} pts`,
-        "#3b82f6",
+        col,
       );
       hexParts.push(
-        `<polygon points="${hexPolygonPoints(c.cx, c.cy, hexR - 0.8)}" fill="#3b82f6" fill-opacity="${r2(op)}" stroke="var(--card)" stroke-width="0.9"${tip}/>`,
+        `<polygon points="${hexPolygonPoints(c.cx, c.cy, hexR + 0.15)}" fill="${col}" stroke="${col}" stroke-width="0.4"${tip}/>`,
       );
-      if (spec.showValues && hexR >= 12) {
+      if (spec.showValues && hexR >= 10) {
         hexParts.push(
-          `<text x="${r2(c.cx)}" y="${r2(c.cy + 3.5)}" text-anchor="middle" font-size="9.5" fill="${ratio > 0.55 ? "#ffffff" : "var(--foreground)"}">${c.count}</text>`,
+          `<text x="${r2(c.cx)}" y="${r2(c.cy + 3.5)}" text-anchor="middle" font-size="9" fill="${t > 0.62 ? "#111827" : "#ffffff"}">${c.count}</text>`,
         );
       }
     }
@@ -1250,7 +1285,7 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
       const tip = tipAttrs(`x = ${formatNumber(p.x)}`, s?.name ?? null, `${printed(p.y, spec.unit)}${sizeTxt}`, col);
       const bucket = bySeries.get(p.series) ?? [];
       bucket.push(
-        `<circle cx="${r2(xpx(p.x))}" cy="${r2(ypx(p.y))}" r="${r2(Math.max(1.5, pr))}" fill="${col}" fill-opacity="${r2(op)}" stroke="var(--background)" stroke-width="1.4"${tip}/>`,
+        `<circle cx="${r2(xpx(p.x))}" cy="${r2(ypx(p.y))}" r="${r2(Math.max(1.5, pr))}" fill="${col}" fill-opacity="${r2(op)}" stroke="var(--background)" stroke-width="1.2"${tip}/>`,
       );
       if (spec.showValues && points.length <= 24) {
         bucket.push(
@@ -1264,75 +1299,150 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
     }
   }
 
-  // 2) Identity line y = x (great for ML y_true vs y_pred!)
+  // 2) Identity line y = x + OLS regression line (styled cleanly in rich crimson like matplotlib)
   const overlayParts: string[] = [];
-  if (spec.identityLine) {
+  const lineCol = "#c0392b";
+  const hasIdentity = spec.identityLine === true;
+  let hasPooledReg = false;
+  let pooledReg: ReturnType<typeof linearRegression> = null;
+
+  if (hasIdentity) {
     const lo = Math.max(sx.min, sy.min);
     const hi = Math.min(sx.max, sy.max);
     if (hi > lo) {
-      const x1 = xpx(lo);
-      const y1 = ypx(lo);
-      const x2 = xpx(hi);
-      const y2 = ypx(hi);
       overlayParts.push(
-        `<line x1="${r2(x1)}" y1="${r2(y1)}" x2="${r2(x2)}" y2="${r2(y2)}" stroke="var(--muted-foreground)" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.85"/>`,
-        `<text x="${r2(x2 - 4)}" y="${r2(Math.max(f.top + 12, y2 + 12))}" text-anchor="end" font-size="10" font-weight="600" fill="var(--muted-foreground)">y = x</text>`,
+        `<line x1="${r2(xpx(lo))}" y1="${r2(ypx(lo))}" x2="${r2(xpx(hi))}" y2="${r2(ypx(hi))}" stroke="${lineCol}" stroke-width="1.6" stroke-dasharray="5 3.5" opacity="0.92"/>`,
       );
     }
   }
 
-  // 3) Linear regression trendline (per series on scatter/bubble, or pooled on hexbin/single series)
-  let statsSummaryHtml = "";
   if (spec.trendline) {
-    const pooled = spec.type === "hexbin" || spec.series.length === 1;
+    const pooled = isHexbin || spec.series.length === 1;
     if (pooled) {
-      const reg = linearRegression(points);
-      if (reg) {
-        const x0 = sx.min;
-        const x1 = sx.max;
-        const px0 = xpx(x0);
-        const px1 = xpx(x1);
-        const py0 = ypx(reg.slope * x0 + reg.intercept);
-        const py1 = ypx(reg.slope * x1 + reg.intercept);
-        const regColor = spec.type === "hexbin" ? "#f97316" : seriesColor(spec.series, 0);
+      pooledReg = linearRegression(points);
+      if (pooledReg) {
+        hasPooledReg = true;
+        const x0 = Math.min(...allXs);
+        const x1 = Math.max(...allXs);
         overlayParts.push(
-          `<line x1="${r2(px0)}" y1="${r2(py0)}" x2="${r2(px1)}" y2="${r2(py1)}" stroke="${regColor}" stroke-width="2" opacity="0.95"/>`,
+          `<line x1="${r2(xpx(x0))}" y1="${r2(ypx(pooledReg.slope * x0 + pooledReg.intercept))}" x2="${r2(xpx(x1))}" y2="${r2(ypx(pooledReg.slope * x1 + pooledReg.intercept))}" stroke="${lineCol}" stroke-width="1.8" opacity="0.95"/>`,
         );
-        const sign = reg.intercept >= 0 ? "+" : "−";
-        const eq = `y = ${reg.slope.toFixed(2)}x ${sign} ${Math.abs(reg.intercept).toFixed(2)}`;
-        const pills: string[] = [
-          `<span class="chip"><span class="dot" style="background:${regColor}"></span>Fit: ${esc(eq)} · R² = ${reg.r2.toFixed(3)}</span>`,
-        ];
-        if (spec.identityLine) {
-          const m = predictionMetrics(points);
-          if (m) {
-            const biasSign = m.bias >= 0 ? "+" : "";
-            pills.push(
-              `<span class="chip">RMSE: ${esc(formatNumber(Number(m.rmse.toPrecision(3))))} · MAE: ${esc(formatNumber(Number(m.mae.toPrecision(3))))} · Bias: ${esc(biasSign + formatNumber(Number(m.bias.toPrecision(3))))}</span>`,
-            );
-          }
-        }
-        statsSummaryHtml = `<div class="g-legend" style="padding-top:4px">${pills.join("")}</div>`;
       }
     } else {
       spec.series.forEach((_, si) => {
         const sPts = points.filter((p) => p.series === si);
         const col = seriesColor(spec.series, si);
-        overlayParts.push(
-          `<g data-series-idx="${si}">${trendlineOverlaySvg(sPts, xpx, ypx, col, f)}</g>`,
-        );
+        overlayParts.push(`<g data-series-idx="${si}">${trendlineOverlaySvg(sPts, xpx, ypx, col, f)}</g>`);
       });
-    }
-  } else if (spec.identityLine) {
-    const m = predictionMetrics(points);
-    if (m) {
-      const biasSign = m.bias >= 0 ? "+" : "";
-      statsSummaryHtml = `<div class="g-legend" style="padding-top:4px"><span class="chip">y = x · RMSE: ${esc(formatNumber(Number(m.rmse.toPrecision(3))))} · MAE: ${esc(formatNumber(Number(m.mae.toPrecision(3))))} · Bias: ${esc(biasSign + formatNumber(Number(m.bias.toPrecision(3))))}</span></div>`;
     }
   }
 
   if (overlayParts.length > 0) {
     parts.push(`<g clip-path="url(#${clipId})">${overlayParts.join("")}</g>`);
+  }
+
+  // 3) Crisp matplotlib plot frame box
+  if (isHexbin || hasIdentity) {
+    parts.push(
+      `<rect x="${f.left}" y="${f.top}" width="${r2(f.plotW)}" height="${r2(f.plotH)}" fill="none" stroke="var(--border)" stroke-width="1.1"/>`,
+    );
+  }
+
+  // 4) In-plot ML Metrics Box (top-left) when identityLine or pooled trendline is active
+  if (hasIdentity || hasPooledReg) {
+    const m = hasIdentity ? predictionMetrics(points) : null;
+    const metricLines: { label: string; value: string; color: string }[] = [];
+    if (m) {
+      metricLines.push({ label: "R2   ", value: fmtMetric(m.r2), color: metricToneColor("r2", m.r2) });
+      if (m.nRmse !== null) {
+        metricLines.push({ label: "nRMSE", value: fmtMetric(m.nRmse), color: metricToneColor("nerr", m.nRmse) });
+      }
+      if (m.nMae !== null) {
+        metricLines.push({ label: "nMAE ", value: fmtMetric(m.nMae), color: metricToneColor("nerr", m.nMae) });
+      }
+      metricLines.push({ label: "RMSE ", value: fmtMetric(m.rmse), color: "var(--foreground)" });
+      metricLines.push({ label: "MAE  ", value: fmtMetric(m.mae), color: "var(--foreground)" });
+      const biasSign = m.bias >= 0 ? "+" : "";
+      metricLines.push({ label: "Bias ", value: `${biasSign}${fmtMetric(m.bias)}`, color: "var(--muted-foreground)" });
+    } else if (pooledReg) {
+      metricLines.push({ label: "R²   ", value: fmtMetric(pooledReg.r2), color: metricToneColor("r2", pooledReg.r2) });
+      const sign = pooledReg.intercept >= 0 ? "+" : "−";
+      metricLines.push({
+        label: "Fit  ",
+        value: `${pooledReg.slope.toFixed(2)}x ${sign} ${Math.abs(pooledReg.intercept).toFixed(2)}`,
+        color: "var(--foreground)",
+      });
+    }
+    if (metricLines.length > 0) {
+      const lineH = 14.5;
+      const boxW = 128;
+      const boxH = metricLines.length * lineH + 10;
+      const bx = f.left + 8;
+      const by = f.top + 8;
+      parts.push(
+        `<rect x="${r2(bx)}" y="${r2(by)}" width="${boxW}" height="${r2(boxH)}" rx="5" fill="var(--card)" fill-opacity="0.86" stroke="var(--border)" stroke-width="0.8"/>`,
+      );
+      metricLines.forEach((ml, idx) => {
+        parts.push(
+          `<text x="${r2(bx + 7)}" y="${r2(by + 15 + idx * lineH)}" font-size="10.5" font-weight="600" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="${ml.color}" xml:space="preserve">${esc(`${ml.label} : ${ml.value}`)}</text>`,
+        );
+      });
+    }
+  }
+
+  // 5) In-plot Legend Box (bottom-right) for y = x and regression
+  if (hasIdentity || hasPooledReg) {
+    const legendItems: { label: string; dashed: boolean }[] = [];
+    if (hasIdentity) legendItems.push({ label: "y = x", dashed: true });
+    if (hasPooledReg) legendItems.push({ label: "regression", dashed: false });
+    const rowH = 16;
+    const lw = 104;
+    const lh = legendItems.length * rowH + 10;
+    const lx = f.left + f.plotW - lw - 8;
+    const ly = f.top + f.plotH - lh - 8;
+    parts.push(
+      `<rect x="${r2(lx)}" y="${r2(ly)}" width="${lw}" height="${lh}" rx="5" fill="var(--card)" fill-opacity="0.9" stroke="var(--border)" stroke-width="0.9"/>`,
+    );
+    legendItems.forEach((item, idx) => {
+      const cy = ly + 13 + idx * rowH;
+      const dash = item.dashed ? ' stroke-dasharray="4 2.5"' : "";
+      parts.push(
+        `<line x1="${r2(lx + 8)}" y1="${r2(cy)}" x2="${r2(lx + 30)}" y2="${r2(cy)}" stroke="${lineCol}" stroke-width="1.6"${dash}/>`,
+        `<text x="${r2(lx + 36)}" y="${r2(cy + 3.5)}" font-size="10.5" fill="var(--foreground)">${esc(item.label)}</text>`,
+      );
+    });
+  }
+
+  // 6) Vertical Viridis Colorbar on the right for hexbin
+  if (isHexbin) {
+    const cbX = f.left + f.plotW + 14;
+    const cbW = 12;
+    const useLogDensity = hexMaxCount >= 4;
+    parts.push(
+      `<rect x="${r2(cbX)}" y="${f.top}" width="${cbW}" height="${r2(f.plotH)}" fill="url(#g-viridis)" stroke="var(--border)" stroke-width="1"/>`,
+    );
+    if (useLogDensity) {
+      const maxExp = Math.floor(Math.log10(hexMaxCount));
+      const logMax = Math.log10(hexMaxCount);
+      for (let exp = 0; exp <= maxExp; exp++) {
+        const ratio = logMax > 0 ? exp / logMax : 0;
+        const ty = f.top + f.plotH * (1 - ratio);
+        parts.push(
+          `<line x1="${r2(cbX + cbW)}" y1="${r2(ty)}" x2="${r2(cbX + cbW + 4)}" y2="${r2(ty)}" stroke="var(--muted-foreground)" stroke-width="1"/>`,
+          `<text x="${r2(cbX + cbW + 6)}" y="${r2(ty + 3.5)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">10<tspan baseline-shift="super" font-size="7.5">${exp}</tspan></text>`,
+        );
+      }
+      parts.push(
+        `<text transform="translate(${r2(f.width - 10)} ${r2(f.top + f.plotH / 2)}) rotate(-90)" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">log(N points)</text>`,
+      );
+    } else {
+      const topLabel = String(hexMaxCount);
+      parts.push(
+        `<text x="${r2(cbX + cbW + 5)}" y="${r2(f.top + f.plotH + 3)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">1</text>`,
+        `<text x="${r2(cbX + cbW + 5)}" y="${r2(f.top + 6)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">${esc(topLabel)}</text>`,
+        `<text transform="translate(${r2(f.width - 10)} ${r2(f.top + f.plotH / 2)}) rotate(-90)" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">N points</text>`,
+      );
+    }
   }
 
   if (lineAnns && lineAnns.length > 0) {
@@ -1341,7 +1451,7 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
 
   parts.push(xLabelSvg(spec, f));
   parts.push(yLabelSvg(spec, f));
-  return { svgMarkup: svg(parts.join(""), f.width, f.height, spec.title), extraHtml: statsSummaryHtml };
+  return { svgMarkup: svg(parts.join(""), f.width, f.height, spec.title), extraHtml: "" };
 }
 
 /** Histogram: automatic or custom binning of raw numeric values. */
