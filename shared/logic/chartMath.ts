@@ -110,6 +110,7 @@ export interface Scale {
   readonly min: number;
   readonly max: number;
   readonly ticks: readonly number[];
+  readonly log?: boolean;
 }
 
 /**
@@ -128,6 +129,338 @@ export function niceScale(low: number, high: number, count = 4, zero = false): S
     Number((min + i * step).toPrecision(12)),
   );
   return { min: ticks[0]!, max: ticks[ticks.length - 1]!, ticks };
+}
+
+/** Logarithmic base-10 scale for positive values. */
+export function niceLogScale(low: number, high: number): Scale {
+  const safeLow = low > 0 && Number.isFinite(low) ? low : 1;
+  const safeHigh = high > safeLow && Number.isFinite(high) ? high : safeLow * 10;
+  const minExp = Math.floor(Math.log10(safeLow));
+  let maxExp = Math.ceil(Math.log10(safeHigh));
+  if (maxExp <= minExp) maxExp = minExp + 1;
+  const decades = maxExp - minExp;
+  const ticks: number[] = [];
+  for (let exp = minExp; exp <= maxExp; exp++) {
+    const base = Number((10 ** exp).toPrecision(12));
+    ticks.push(base);
+    if (decades <= 2 && exp < maxExp) {
+      ticks.push(Number((2 * 10 ** exp).toPrecision(12)));
+      ticks.push(Number((5 * 10 ** exp).toPrecision(12)));
+    }
+  }
+  return { min: ticks[0]!, max: ticks[ticks.length - 1]!, ticks, log: true };
+}
+
+/** Scale supporting manual min/max bounds and optional logarithmic scaling. */
+export function buildAxisScale(
+  values: readonly number[],
+  opts: { zero?: boolean; log?: boolean; min?: number; max?: number; count?: number } = {},
+): Scale {
+  const finite = values.filter((v) => Number.isFinite(v) && (!opts.log || v > 0));
+  if (opts.log) {
+    const dataLow = finite.length > 0 ? Math.min(...finite) : 1;
+    const dataHigh = finite.length > 0 ? Math.max(...finite) : 100;
+    const low = opts.min !== undefined && opts.min > 0 ? opts.min : dataLow;
+    const high = opts.max !== undefined && opts.max > low ? opts.max : Math.max(dataHigh, low * 10);
+    return niceLogScale(low, high);
+  }
+  const dataLow = finite.length > 0 ? Math.min(...finite) : 0;
+  const dataHigh = finite.length > 0 ? Math.max(...finite) : 1;
+  const low = opts.min !== undefined && Number.isFinite(opts.min) ? opts.min : dataLow;
+  const high = opts.max !== undefined && Number.isFinite(opts.max) ? opts.max : dataHigh;
+  const zero = opts.zero === true && opts.min === undefined && opts.max === undefined;
+  const scale = niceScale(Math.min(low, high), Math.max(low, high), opts.count ?? 4, zero);
+  if (opts.min === undefined && opts.max === undefined) return scale;
+  const min = opts.min !== undefined && Number.isFinite(opts.min) ? opts.min : scale.min;
+  const max = opts.max !== undefined && Number.isFinite(opts.max) ? opts.max : scale.max;
+  if (!(max > min)) return scale;
+  const step = niceStep((max - min) / (opts.count ?? 4));
+  const ticks: number[] = [Number(min.toPrecision(12))];
+  const firstTick = Math.ceil(min / step) * step;
+  for (let t = firstTick; t < max - step * 1e-6; t += step) {
+    const clean = Number(t.toPrecision(12));
+    if (clean > min + step * 0.15) ticks.push(clean);
+  }
+  if (ticks[ticks.length - 1] !== Number(max.toPrecision(12))) {
+    ticks.push(Number(max.toPrecision(12)));
+  }
+  return { min, max, ticks };
+}
+
+/** Normalized [0..1] position of `v` along `scale` (linear or log). */
+export function scaleRatio(v: number, scale: Scale): number {
+  if (scale.log) {
+    const safeMin = Math.max(1e-12, scale.min);
+    const safeMax = Math.max(safeMin * 10, scale.max);
+    const safeV = Math.max(safeMin, v);
+    const denom = Math.log10(safeMax) - Math.log10(safeMin);
+    return denom > 0 ? (Math.log10(safeV) - Math.log10(safeMin)) / denom : 0;
+  }
+  const denom = scale.max - scale.min;
+  return denom !== 0 ? (v - scale.min) / denom : 0;
+}
+
+/** Smart tick thinning: returns indices to display so dense X labels never overlap. */
+export function selectTickIndices(count: number, maxTicks: number): number[] {
+  if (count <= 0) return [];
+  const cap = Math.max(2, Math.floor(maxTicks));
+  if (count <= cap) return Array.from({ length: count }, (_, i) => i);
+  const step = Math.ceil((count - 1) / (cap - 1));
+  const indices: number[] = [];
+  for (let i = 0; i < count; i += step) indices.push(i);
+  if (indices[indices.length - 1] !== count - 1) {
+    if (indices.length > 1 && count - 1 - indices[indices.length - 1]! < step * 0.5) {
+      indices[indices.length - 1] = count - 1;
+    } else {
+      indices.push(count - 1);
+    }
+  }
+  return indices;
+}
+
+export interface HistogramBin {
+  readonly start: number;
+  readonly end: number;
+  readonly count: number;
+  readonly label: string;
+}
+
+/** Groups numeric values into evenly-spaced histogram bins. */
+export function histogramBins(values: readonly (number | null)[], requestedBins?: number): HistogramBin[] {
+  const nums = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  if (nums.length === 0) return [];
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const binCount =
+    requestedBins !== undefined && Number.isFinite(requestedBins)
+      ? Math.max(2, Math.min(30, Math.round(requestedBins)))
+      : Math.max(4, Math.min(20, Math.ceil(Math.log2(nums.length) + 1)));
+  if (max === min) {
+    return [{ start: min, end: max, count: nums.length, label: formatNumber(min) }];
+  }
+  const width = (max - min) / binCount;
+  const counts = Array.from<number>({ length: binCount }).fill(0);
+  for (const v of nums) {
+    const idx = Math.min(binCount - 1, Math.max(0, Math.floor((v - min) / width)));
+    counts[idx]! += 1;
+  }
+  return counts.map((count, i) => {
+    const start = min + i * width;
+    const end = i === binCount - 1 ? max : min + (i + 1) * width;
+    const sTxt = formatNumber(Number(start.toPrecision(3)));
+    const eTxt = formatNumber(Number(end.toPrecision(3)));
+    return { start, end, count, label: `${sTxt}–${eTxt}` };
+  });
+}
+
+export interface BoxplotSummary {
+  readonly min: number;
+  readonly q1: number;
+  readonly median: number;
+  readonly q3: number;
+  readonly max: number;
+  readonly mean: number;
+  readonly outliers: readonly number[];
+  readonly count: number;
+}
+
+function quantile(sorted: readonly number[], p: number): number {
+  const pos = (sorted.length - 1) * p;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sorted[base + 1];
+  return next !== undefined ? sorted[base]! + rest * (next - sorted[base]!) : sorted[base]!;
+}
+
+/** Computes Tukey boxplot quartiles, 1.5*IQR whiskers, mean, and outliers. */
+export function boxplotStats(values: readonly (number | null)[]): BoxplotSummary | null {
+  const sorted = values
+    .filter((v): v is number => v !== null && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (sorted.length === 0) return null;
+  const q1 = quantile(sorted, 0.25);
+  const median = quantile(sorted, 0.5);
+  const q3 = quantile(sorted, 0.75);
+  const iqr = q3 - q1;
+  const lowFence = q1 - 1.5 * iqr;
+  const highFence = q3 + 1.5 * iqr;
+  const inliers = sorted.filter((v) => v >= lowFence && v <= highFence);
+  const outliers = sorted.filter((v) => v < lowFence || v > highFence);
+  const mean = sorted.reduce((s, v) => s + v, 0) / sorted.length;
+  return {
+    min: inliers[0] ?? sorted[0]!,
+    q1,
+    median,
+    q3,
+    max: inliers[inliers.length - 1] ?? sorted[sorted.length - 1]!,
+    mean,
+    outliers,
+    count: sorted.length,
+  };
+}
+
+export interface WaterfallStep {
+  readonly label: string;
+  readonly value: number;
+  readonly start: number;
+  readonly end: number;
+  readonly isTotal: boolean;
+}
+
+/** Cumulative bridge steps for waterfall charts. Labels starting with "Total"/"Net" anchor at 0. */
+export function waterfallSteps(labels: readonly string[], values: readonly (number | null)[]): WaterfallStep[] {
+  const steps: WaterfallStep[] = [];
+  let running = 0;
+  for (let i = 0; i < Math.max(labels.length, values.length); i++) {
+    const v = values[i] ?? null;
+    if (v === null || !Number.isFinite(v)) continue;
+    const label = labels[i] || `Step ${i + 1}`;
+    const isTotal = i > 0 && /^(total|net|subtotal|solde)\b/i.test(label.trim());
+    if (isTotal) {
+      steps.push({ label, value: v, start: 0, end: v, isTotal: true });
+      running = v;
+    } else {
+      const start = running;
+      const end = running + v;
+      steps.push({ label, value: v, start, end, isTotal: false });
+      running = end;
+    }
+  }
+  return steps;
+}
+
+export interface LinearRegressionResult {
+  readonly slope: number;
+  readonly intercept: number;
+  readonly r2: number;
+}
+
+/** Ordinary least squares linear regression + R^2. */
+export function linearRegression(points: readonly { readonly x: number; readonly y: number }[]): LinearRegressionResult | null {
+  if (points.length < 2) return null;
+  const n = points.length;
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (const p of points) {
+    sx += p.x;
+    sy += p.y;
+    sxx += p.x * p.x;
+    sxy += p.x * p.y;
+  }
+  const denom = n * sxx - sx * sx;
+  if (Math.abs(denom) < 1e-12) return null;
+  const slope = (n * sxy - sx * sy) / denom;
+  const intercept = (sy - slope * sx) / n;
+  const meanY = sy / n;
+  let ssTot = 0;
+  let ssRes = 0;
+  for (const p of points) {
+    const pred = slope * p.x + intercept;
+    ssTot += (p.y - meanY) ** 2;
+    ssRes += (p.y - pred) ** 2;
+  }
+  const r2 = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 1;
+  return { slope, intercept, r2 };
+}
+
+/** Normalized signed intensity in [-1, 1] for diverging heatmaps. */
+export function divergingLevel(value: number, maxAbs: number): number {
+  if (!(maxAbs > 0) || !Number.isFinite(value)) return 0;
+  return Math.max(-1, Math.min(1, value / maxAbs));
+}
+
+export interface HexCell {
+  /** Pixel center X inside plot frame. */
+  readonly cx: number;
+  /** Pixel center Y inside plot frame. */
+  readonly cy: number;
+  readonly count: number;
+  readonly meanX: number;
+  readonly meanY: number;
+}
+
+/**
+ * 2D hexagonal binning in pixel space (like matplotlib `plt.hexbin`).
+ * Points are mapped to pointy-top axial hex coordinates of radius `hexRadius` px.
+ */
+export function hexbinPoints(
+  points: readonly { readonly px: number; readonly py: number; readonly x: number; readonly y: number }[],
+  hexRadius: number,
+): HexCell[] {
+  if (points.length === 0 || !(hexRadius > 0)) return [];
+  const r = hexRadius;
+  const sqrt3 = Math.sqrt(3);
+  const buckets = new Map<string, { q: number; s: number; count: number; sumX: number; sumY: number }>();
+
+  for (const p of points) {
+    // Convert pixel (px, py) to fractional pointy-top axial (q, r_ax)
+    const fq = ((sqrt3 / 3) * p.px - (1 / 3) * p.py) / r;
+    const fr = ((2 / 3) * p.py) / r;
+    const fs = -fq - fr;
+    // Cube rounding to nearest hex center
+    let rq = Math.round(fq);
+    let rr = Math.round(fr);
+    const rs = Math.round(fs);
+    const dq = Math.abs(rq - fq);
+    const dr = Math.abs(rr - fr);
+    const ds = Math.abs(rs - fs);
+    if (dq > dr && dq > ds) {
+      rq = -rr - rs;
+    } else if (dr > ds) {
+      rr = -rq - rs;
+    }
+    const key = `${rq},${rr}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.sumX += p.x;
+      existing.sumY += p.y;
+    } else {
+      buckets.set(key, { q: rq, s: rr, count: 1, sumX: p.x, sumY: p.y });
+    }
+  }
+
+  const cells: HexCell[] = [];
+  for (const b of buckets.values()) {
+    const cx = r * sqrt3 * (b.q + b.s / 2);
+    const cy = r * 1.5 * b.s;
+    cells.push({
+      cx,
+      cy,
+      count: b.count,
+      meanX: b.sumX / b.count,
+      meanY: b.sumY / b.count,
+    });
+  }
+  return cells;
+}
+
+export interface PredictionMetrics {
+  readonly rmse: number;
+  readonly mae: number;
+  readonly bias: number;
+}
+
+/** Computes RMSE, MAE, and mean bias (mean(y - x)) for y_true vs y_pred scatter/hexbin plots. */
+export function predictionMetrics(points: readonly { readonly x: number; readonly y: number }[]): PredictionMetrics | null {
+  if (points.length === 0) return null;
+  let sqErr = 0;
+  let absErr = 0;
+  let sumBias = 0;
+  for (const p of points) {
+    const err = p.y - p.x;
+    sqErr += err * err;
+    absErr += Math.abs(err);
+    sumBias += err;
+  }
+  const n = points.length;
+  return {
+    rmse: Math.sqrt(sqErr / n),
+    mae: absErr / n,
+    bias: sumBias / n,
+  };
 }
 
 /** A number, or a string that is exactly one (`"2.5"`, `" 10 "`); else null. Scatter x values. */

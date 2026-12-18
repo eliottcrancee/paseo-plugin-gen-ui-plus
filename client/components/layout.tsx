@@ -1,6 +1,6 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import React, { useContext, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { finiteNumber, list, nodes, optionalText, text, type Props } from "../../shared/logic/values";
 import { RenderNode, RenderNodes } from "../node-renderer";
 import { CardDepthContext, propsKey, usePersistedState, useUiRuntime } from "../runtime";
@@ -120,6 +120,8 @@ export function Tabs({ props }: { props: Props }) {
   const activeIdx = Math.min(Math.max(0, selected), Math.max(0, labels.length - 1));
   const activeChild = children[activeIdx];
 
+  const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
+
   return (
     <View style={{ gap: 10 }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexGrow: 1 }}>
@@ -127,10 +129,12 @@ export function Tabs({ props }: { props: Props }) {
           style={{
             flexDirection: "row",
             flexGrow: 1,
-            gap: 4,
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: theme.colors.border,
-            paddingBottom: 6,
+            gap: 6,
+            padding: 4,
+            borderRadius: 10,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
           }}
         >
           {labels.map((label, index) => {
@@ -139,19 +143,40 @@ export function Tabs({ props }: { props: Props }) {
               <Pressable
                 key={`${label}:${index}`}
                 accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 onPress={() => setSelected(index)}
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: 6,
-                  backgroundColor: active ? theme.colors.surface2 : "transparent",
+                style={(state) => {
+                  const hovered = Boolean((state as { hovered?: boolean }).hovered);
+                  const pressed = state.pressed;
+                  return [
+                    {
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: active
+                        ? theme.colors.accent
+                        : hovered
+                          ? `${theme.colors.accent}88`
+                          : theme.colors.border,
+                      backgroundColor: active
+                        ? `${theme.colors.accent}22`
+                        : hovered
+                          ? theme.colors.surface2
+                          : theme.colors.surface0,
+                      opacity: pressed ? 0.82 : 1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    },
+                    webCursor as never,
+                  ];
                 }}
               >
                 <Text
                   style={{
                     color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                     fontSize: 12.5,
-                    fontWeight: active ? "600" : "400",
+                    fontWeight: active ? "600" : "500",
                   }}
                 >
                   {label}
@@ -172,12 +197,13 @@ export function Details({ props }: { props: Props }) {
   const children = nodes(props.children);
   const initialOpen = props.open === true;
   const [open, setOpen] = useState(initialOpen);
+  const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
 
   return (
     <View
       style={{
         borderRadius: 8,
-        borderWidth: StyleSheet.hairlineWidth,
+        borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
         overflow: "hidden",
@@ -185,24 +211,46 @@ export function Details({ props }: { props: Props }) {
     >
       <Pressable
         accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
         onPress={() => setOpen((prev) => !prev)}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: 12,
-          paddingVertical: 9,
-          gap: 8,
+        style={(state) => {
+          const hovered = Boolean((state as { hovered?: boolean }).hovered);
+          return [
+            {
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 12,
+              paddingVertical: 9,
+              gap: 8,
+              backgroundColor: hovered ? theme.colors.surface1 : "transparent",
+              opacity: state.pressed ? 0.82 : 1,
+            },
+            webCursor as never,
+          ];
         }}
       >
-        <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500", flex: 1 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flex: 1 }}>
           {title}
         </Text>
-        <Icon
-          name={open ? "ChevronDown" : "ChevronRight"}
-          size={14}
-          color={theme.colors.foregroundMuted}
-        />
+        <View
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: 6,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: theme.colors.border,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name={open ? "ChevronDown" : "ChevronRight"}
+            size={14}
+            color={theme.colors.foreground}
+          />
+        </View>
       </Pressable>
       {open ? (
         <View

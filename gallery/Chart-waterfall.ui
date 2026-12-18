@@ -1,0 +1,10 @@
+Card("ARR Bridge (Waterfall)", [
+  Chart(
+    "waterfall",
+    ["Start ARR", "New", "Expansion", "Churn", "Contraction", "Total ARR"],
+    [400, 120, 55, -45, -15, 515],
+    unit: "k$",
+    showValues: true,
+    height: 260
+  )
+])

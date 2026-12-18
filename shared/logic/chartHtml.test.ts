@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildChartHtml,
+  buildStandaloneChartSvg,
   CHART_PALETTE,
   CHART_TYPES,
   chartColor,
@@ -46,6 +47,33 @@ const CASES: Record<ChartType, ChartSpecInfo> = {
     type: "heatmap",
     labels: ["am", "pm"],
     series: [line("Mon", [1, null]), line("Tue", [0, 3])],
+  }),
+  histogram: spec({
+    type: "histogram",
+    labels: [],
+    series: [line("Scores", [1, 2, 2, 3, 4, 4, 5, 6, 8, 9])],
+  }),
+  boxplot: spec({
+    type: "boxplot",
+    labels: [],
+    series: [line("A", [10, 12, 14, 15, 18, 20, 35]), line("B", [5, 7, 8, 9, 11, 13])],
+  }),
+  waterfall: spec({
+    type: "waterfall",
+    labels: ["Start", "Gain", "Loss", "Total"],
+    series: [line("Bridge", [100, 40, -25, 115])],
+  }),
+  bubble: spec({
+    type: "bubble",
+    labels: ["1", "2", "3"],
+    series: [line("M", [10, 20, 30], { sizes: [5, 15, 30] })],
+  }),
+  hexbin: spec({
+    type: "hexbin",
+    labels: ["1", "2", "3", "4", "5", "6"],
+    series: [line("Pred", [1.1, 2.2, 2.9, 4.1, 4.8, 6.2])],
+    identityLine: true,
+    trendline: true,
   }),
 };
 
@@ -251,7 +279,94 @@ describe("chart html", () => {
     expect(html).toContain('r="5"');
     expect(html).toContain("line-swatch");
     // No horizontal gridlines when showGrid is false.
-    expect(html).not.toContain('<line x1=');
+    expect(html).not.toContain('stroke="var(--border)"');
+  });
+
+  it("supports combo bar+line with dual Y-axis, annotations, and confidence bands", () => {
+    const html = buildChartHtml(
+      spec({
+        type: "bar",
+        labels: ["Q1", "Q2", "Q3", "Q4"],
+        series: [
+          line("Revenue", [100, 140, 160, 190], { type: "bar" }),
+          line("Margin", [18, 21, 20, 24], {
+            type: "line",
+            yAxis: "right",
+            lower: [16, 19, 18, 22],
+            upper: [20, 23, 22, 26],
+          }),
+        ],
+        y2Label: "Margin (%)",
+        y2Unit: "%",
+        annotations: [
+          { y: 22, yAxis: "right", label: "Target 22%", tone: "good" },
+          { yMin: 120, yMax: 160, label: "Band", tone: "info" },
+          { x: "Q3", label: "Release", tone: "warn" },
+        ],
+      }),
+    );
+    expect(html).toContain("<rect ");
+    expect(html).toContain("<path ");
+    expect(html).toContain("Margin (%)");
+    expect(html).toContain("Target 22%");
+    expect(html).toContain("Band");
+    expect(html).toContain("Release");
+    expect(html).toContain('data-toggle-series="0"');
+    expect(html).toContain('id="g-crosshair"');
+    expect(html).toContain('id="g-crosshair-data"');
+    expect(html).not.toMatch(/NaN|undefined|Infinity/);
+  });
+
+  it("renders ML scatter & hexbin with y=x identity line, OLS trendline, and RMSE/Bias metrics", () => {
+    const html = buildChartHtml(
+      spec({
+        type: "hexbin",
+        labels: ["1", "2", "3", "4", "5", "6", "7", "8"],
+        series: [line("Pred", [1.2, 2.1, 2.8, 4.1, 4.9, 5.7, 6.8, 7.5])],
+        identityLine: true,
+        trendline: true,
+      }),
+    );
+    expect(html).toContain("<polygon ");
+    expect(html).toContain("y = x");
+    expect(html).toContain("R² =");
+    expect(html).toContain("RMSE:");
+    expect(html).toContain("Bias:");
+    expect(html).not.toMatch(/NaN|undefined|Infinity/);
+  });
+
+  it("supports logarithmic Y scale, manual bounds, smart X-tick thinning, and diverging heatmaps", () => {
+    const denseLabels = Array.from({ length: 40 }, (_, i) => `Day ${i + 1}`);
+    const denseVals = Array.from({ length: 40 }, (_, i) => 10 * (i + 1));
+    const logHtml = buildChartHtml(
+      spec({
+        type: "line",
+        labels: denseLabels,
+        series: [line("Traffic", denseVals)],
+        yScale: "log",
+        yMin: 10,
+        yMax: 1000,
+      }),
+    );
+    expect(logHtml).not.toMatch(/NaN|undefined|Infinity/);
+    // Dense 40 labels are thinned so not all 40 render as X-axis tick texts.
+    const renderedTicks = logHtml.match(/<text[^>]*>Day \d+<\/text>/g) ?? [];
+    expect(renderedTicks.length).toBeLessThan(20);
+
+    const divHtml = buildChartHtml(
+      spec({
+        type: "heatmap",
+        labels: ["A", "B"],
+        series: [line("A", [1, -0.8]), line("B", [-0.8, 1])],
+        diverging: true,
+      }),
+    );
+    expect(divHtml).toContain("#f43f5e");
+    expect(divHtml).toContain("#3b82f6");
+
+    const standalone = buildStandaloneChartSvg(spec({ title: "Export Me" }));
+    expect(standalone).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(standalone).not.toContain("var(--");
   });
 
   it("adapts the SVG viewBox to narrow side-by-side columns across all chart types", () => {

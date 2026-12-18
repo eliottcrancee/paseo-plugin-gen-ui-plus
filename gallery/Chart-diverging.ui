@@ -1,0 +1,14 @@
+Card("Feature Correlation Matrix (Diverging Heatmap)", [
+  Chart(
+    "heatmap",
+    ["Age", "Income", "Tenure", "Churn"],
+    {
+      Age: [1.0, 0.42, 0.61, -0.35],
+      Income: [0.42, 1.0, 0.28, -0.52],
+      Tenure: [0.61, 0.28, 1.0, -0.74],
+      Churn: [-0.35, -0.52, -0.74, 1.0]
+    },
+    diverging: true,
+    showValues: true
+  )
+])

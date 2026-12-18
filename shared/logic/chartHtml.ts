@@ -5,16 +5,25 @@
 // whole module is testable in node (chartHtml.test.ts).
 
 import {
+  boxplotStats,
+  buildAxisScale,
+  divergingLevel,
   formatShare,
   funnelStages,
   heatLevel,
-  niceScale,
+  hexbinPoints,
+  histogramBins,
+  linearRegression,
   numericValue,
   percentages,
   pieSlices,
+  predictionMetrics,
   radarPoint,
+  scaleRatio,
   scatterPoints,
+  selectTickIndices,
   stackSeries,
+  waterfallSteps,
   type FunnelStage,
   type Scale,
   type Segment,
@@ -22,17 +31,47 @@ import {
 } from "./chartMath";
 import { formatNumber, type Tone } from "./values";
 
-export type ChartType = "bar" | "line" | "area" | "pie" | "scatter" | "radar" | "funnel" | "heatmap";
+export type ChartType =
+  | "bar"
+  | "line"
+  | "area"
+  | "pie"
+  | "scatter"
+  | "radar"
+  | "funnel"
+  | "heatmap"
+  | "histogram"
+  | "boxplot"
+  | "waterfall"
+  | "bubble"
+  | "hexbin";
+
+export interface ChartAnnotationSpec {
+  readonly y?: number;
+  readonly x?: string | number;
+  readonly yMin?: number;
+  readonly yMax?: number;
+  readonly label?: string;
+  readonly tone?: Tone;
+  readonly dashed?: boolean;
+  readonly yAxis?: "left" | "right";
+}
 
 export interface ChartSeriesSpec {
   readonly name: string;
   readonly tone?: Tone;
+  readonly color?: string;
+  readonly type?: "bar" | "line" | "area";
+  readonly yAxis?: "left" | "right";
   readonly dashed: boolean;
   readonly lineDash?: string | null;
   readonly strokeWidth?: number;
   readonly fillOpacity?: number;
   readonly pointRadius?: number;
   readonly values: readonly (number | null)[];
+  readonly lower?: readonly (number | null)[];
+  readonly upper?: readonly (number | null)[];
+  readonly sizes?: readonly (number | null)[];
 }
 
 export interface ChartSpecInfo {
@@ -40,9 +79,11 @@ export interface ChartSpecInfo {
   readonly labels: readonly string[];
   readonly series: readonly ChartSeriesSpec[];
   readonly unit: string;
+  readonly y2Unit?: string;
   readonly title: string | null;
   readonly xLabel: string | null;
   readonly yLabel: string | null;
+  readonly y2Label?: string | null;
   readonly stacked: boolean;
   readonly donut: boolean;
   readonly smooth: boolean;
@@ -53,6 +94,19 @@ export interface ChartSpecInfo {
   readonly showGrid?: boolean;
   readonly showLegend?: boolean;
   readonly tooltip?: boolean;
+  readonly crosshair?: boolean;
+  readonly yMin?: number;
+  readonly yMax?: number;
+  readonly yScale?: "linear" | "log";
+  readonly y2Min?: number;
+  readonly y2Max?: number;
+  readonly y2Scale?: "linear" | "log";
+  readonly xScale?: "linear" | "log";
+  readonly bins?: number;
+  readonly trendline?: boolean;
+  readonly identityLine?: boolean;
+  readonly diverging?: boolean;
+  readonly annotations?: readonly ChartAnnotationSpec[];
 }
 
 const DASH_PRESETS: Readonly<Record<string, string | null>> = {
@@ -112,6 +166,11 @@ export const CHART_TYPES: readonly ChartType[] = [
   "radar",
   "funnel",
   "heatmap",
+  "histogram",
+  "boxplot",
+  "waterfall",
+  "bubble",
+  "hexbin",
 ];
 
 const TONE_VAR: Record<Tone, string> = {
@@ -157,11 +216,23 @@ function sliceColor(index: number): string {
   return chartColor(index);
 }
 
+/** Safe CSS color check (hex, rgb/hsl, or var(--...)). */
+function safeColor(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-f]{3,8}$/i.test(trimmed)) return trimmed;
+  if (/^(rgb|rgba|hsl|hsla)\([0-9.,%\s/]+\)$/i.test(trimmed)) return trimmed;
+  if (/^var\(--[a-z0-9-]+\)$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
 /**
- * A series' color: the semantic tone it explicitly requested, else its distinct
- * position in the 10-color categorical chart palette.
+ * A series' color: custom color, semantic tone, or distinct position in the
+ * 10-color categorical chart palette.
  */
 function seriesColor(series: readonly ChartSeriesSpec[], index: number): string {
+  const custom = safeColor(series[index]?.color);
+  if (custom !== null) return custom;
   const explicitTone = series[index]?.tone;
   return explicitTone !== undefined ? TONE_VAR[explicitTone] : chartColor(index);
 }
@@ -196,52 +267,151 @@ function printed(v: number, unit: string): string {
 
 const CHART_CSS = `.g-chart{position:relative;padding:4px 2px 2px}
 .g-title{font-size:13.5px;font-weight:600;color:var(--foreground);margin:0 0 8px 4px;line-height:1.35}
-.g-legend{display:flex;flex-wrap:wrap;gap:4px 14px;padding:8px 4px 2px 4px}
-.g-legend .chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted-foreground);line-height:1.3}
+.g-legend{display:flex;flex-wrap:wrap;gap:6px 10px;padding:8px 4px 2px 4px}
+.g-legend .chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted-foreground);line-height:1.3;background:transparent;border:1px solid transparent;border-radius:6px;padding:2px 6px;font-family:inherit}
+.g-legend button.chip{cursor:pointer;transition:background 120ms ease,border-color 120ms ease,opacity 120ms ease}
+.g-legend button.chip:hover{background:var(--muted);border-color:var(--border);color:var(--foreground)}
+.g-legend button.chip.off{opacity:0.38;text-decoration:line-through}
 .g-legend .dot{width:9px;height:9px;border-radius:5px;flex:none}
 .g-legend .line-swatch{width:16px;height:0;border-top:2px dashed;flex:none}
+.g-series-hidden{display:none!important}
 .g-mark{cursor:pointer;transition:opacity 120ms ease,filter 120ms ease}
 .g-mark:hover{filter:brightness(1.12)}
-.g-tip{position:absolute;top:0;left:0;z-index:20;pointer-events:none;opacity:0;transition:opacity 110ms ease;background:var(--card);color:var(--foreground);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:12px;line-height:1.35;box-shadow:0 4px 14px rgba(0,0,0,0.18);max-width:240px;white-space:nowrap}
+.g-crosshair{pointer-events:none;transition:opacity 90ms ease}
+.g-tip{position:absolute;top:0;left:0;z-index:20;pointer-events:none;opacity:0;transition:opacity 110ms ease;background:var(--card);color:var(--foreground);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:12px;line-height:1.4;box-shadow:0 6px 18px rgba(0,0,0,0.22);max-width:280px;white-space:nowrap}
 .g-tip.show{opacity:1}
-.g-tip-head{font-weight:600;color:var(--foreground);margin-bottom:2px}
-.g-tip-row{display:flex;align-items:center;gap:6px;color:var(--muted-foreground)}
+.g-tip-head{font-weight:600;color:var(--foreground);margin-bottom:3px;border-bottom:1px solid var(--border);padding-bottom:2px}
+.g-tip-rows{display:flex;flex-direction:column;gap:2px}
+.g-tip-row{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--muted-foreground)}
+.g-tip-left{display:flex;align-items:center;gap:6px}
 .g-tip-dot{width:8px;height:8px;border-radius:4px;flex:none}
-.g-tip-val{font-weight:600;color:var(--foreground)}`;
+.g-tip-val{font-weight:600;color:var(--foreground);font-variant-numeric:tabular-nums}
+.g-tip-total{margin-top:3px;padding-top:3px;border-top:1px dashed var(--border);font-weight:600;color:var(--foreground)}`;
 
 const TOOLTIP_SCRIPT = `(function(){
 var root=document.querySelector(".g-chart"),tip=document.getElementById("g-tip");
-if(!root||!tip)return;
+if(!root)return;
+var hidden={};
+var btns=root.querySelectorAll("[data-toggle-series]");
+function applyVisibility(){
+for(var i=0;i < btns.length;i++){
+var idx=btns[i].getAttribute("data-toggle-series");
+var isOff=!!hidden[idx];
+btns[i].classList.toggle("off",isOff);
+btns[i].setAttribute("aria-pressed",isOff?"false":"true");
+var nodes=root.querySelectorAll('[data-series-idx="'+idx+'"]');
+for(var j=0;j<nodes.length;j++){nodes[j].classList.toggle("g-series-hidden",isOff);}
+}
+}
+for(var idxBtn=0;idxBtn < btns.length;idxBtn++){
+(function(btn){
+btn.addEventListener("click",function(){
+var idx=btn.getAttribute("data-toggle-series");
+hidden[idx]=!hidden[idx];
+var allOff=true;
+for(var k=0;k < btns.length;k++){if(!hidden[btns[k].getAttribute("data-toggle-series")]){allOff=false;break;}}
+if(allOff)hidden={};
+applyVisibility();
+});
+btn.addEventListener("dblclick",function(){
+var idx=btn.getAttribute("data-toggle-series");
+var othersHidden=true;
+for(var k=0;k < btns.length;k++){
+var o=btns[k].getAttribute("data-toggle-series");
+if(o!==idx&&!hidden[o]){othersHidden=false;break;}
+}
+hidden={};
+if(!othersHidden){
+for(var k=0;k < btns.length;k++){
+var o=btns[k].getAttribute("data-toggle-series");
+if(o!==idx)hidden[o]=true;
+}
+}
+applyVisibility();
+});
+})(btns[idxBtn]);
+}
+if(!tip)return;
 var head=document.createElement("div");head.className="g-tip-head";
-var row=document.createElement("div");row.className="g-tip-row";
-var dot=document.createElement("span");dot.className="g-tip-dot";
-var ser=document.createElement("span");
-var val=document.createElement("span");val.className="g-tip-val";
-row.appendChild(dot);row.appendChild(ser);row.appendChild(val);
-tip.appendChild(head);tip.appendChild(row);
+var rows=document.createElement("div");rows.className="g-tip-rows";
+tip.appendChild(head);tip.appendChild(rows);
 function place(e){
-var r=root.getBoundingClientRect(),x=e.clientX-r.left+12,y=e.clientY-r.top-12;
-var tw=tip.offsetWidth||120,th=tip.offsetHeight||44;
-if(x+tw>r.width-4)x=Math.max(4,e.clientX-r.left-tw-12);
+var r=root.getBoundingClientRect(),x=e.clientX-r.left+14,y=e.clientY-r.top-12;
+var tw=tip.offsetWidth||130,th=tip.offsetHeight||48;
+if(x+tw>r.width-4)x=Math.max(4,e.clientX-r.left-tw-14);
 if(y+th>r.height-4)y=Math.max(4,r.height-th-4);
 if(y<4)y=4;
 tip.style.transform="translate("+Math.round(x)+"px,"+Math.round(y)+"px)";
 }
-root.addEventListener("pointermove",function(e){
-var el=e.target&&e.target.closest?e.target.closest("[data-tip-value]"):null;
-if(!el){tip.classList.remove("show");return;}
+function addRow(label,val,color,cls){
+var row=document.createElement("div");row.className="g-tip-row"+(cls?" "+cls:"");
+var left=document.createElement("span");left.className="g-tip-left";
+if(color){var dot=document.createElement("span");dot.className="g-tip-dot";dot.style.background=color;left.appendChild(dot);}
+var ser=document.createElement("span");ser.textContent=label;left.appendChild(ser);
+var v=document.createElement("span");v.className="g-tip-val";v.textContent=val;
+row.appendChild(left);row.appendChild(v);rows.appendChild(row);
+}
+var xDataEl=document.getElementById("g-crosshair-data");
+var xLine=document.getElementById("g-crosshair");
+var svgEl=root.querySelector("svg");
+var xData=null;
+if(xDataEl){try{xData=JSON.parse(xDataEl.textContent||"null");}catch(_e){xData=null;}}
+function showMarkTip(el,e){
 var t=el.getAttribute("data-tip-title")||"";
 var s=el.getAttribute("data-tip-series")||"";
 var v=el.getAttribute("data-tip-value")||"";
 var c=el.getAttribute("data-tip-color")||"var(--primary)";
 head.textContent=t;head.style.display=t?"block":"none";
-dot.style.background=c;
-ser.textContent=s?s+": ":"";
-val.textContent=v;
+rows.innerHTML="";
+addRow(s||"Value",v,c,"");
 tip.classList.add("show");
 place(e);
+}
+root.addEventListener("pointermove",function(e){
+if(xData&&svgEl&&xLine&&xData.positions&&xData.positions.length>0){
+var sr=svgEl.getBoundingClientRect();
+if(sr.width>0&&sr.height>0){
+var vbW=xData.w,vbH=xData.h;
+var sx=(e.clientX-sr.left)/sr.width*vbW;
+var sy=(e.clientY-sr.top)/sr.height*vbH;
+if(sx>=xData.left-10&&sx<=xData.left+xData.plotW+10&&sy>=xData.top-6&&sy<=xData.top+xData.plotH+6){
+var best=0,minD=1e9;
+for(var i=0;i<xData.positions.length;i++){
+var d=Math.abs(xData.positions[i]-sx);
+if(d<minD){minD=d;best=i;}
+}
+var px=xData.positions[best];
+xLine.setAttribute("x1",px);xLine.setAttribute("x2",px);xLine.setAttribute("opacity","0.45");
+head.textContent=xData.labels[best]||"";head.style.display=head.textContent?"block":"none";
+rows.innerHTML="";
+var total=0,visCount=0;
+for(var si=0;si<xData.series.length;si++){
+if(hidden[String(si)])continue;
+var s=xData.series[si];
+var raw=s.raw[best];
+var txt=s.txt[best];
+if(txt==null)continue;
+visCount++;
+if(typeof raw==="number")total+=raw;
+addRow(s.name,txt,s.color,"");
+}
+if(xData.stacked&&visCount>1){
+var totTxt=Number.isFinite(total)?(Math.round(total*100)/100).toLocaleString("en-US")+(xData.unit?" "+xData.unit:""):"";
+if(totTxt)addRow("Total",totTxt,"","g-tip-total");
+}
+if(visCount>0){tip.classList.add("show");place(e);return;}
+}
+}
+xLine.setAttribute("opacity","0");
+}
+var el=e.target&&e.target.closest?e.target.closest("[data-tip-value]"):null;
+if(!el){tip.classList.remove("show");return;}
+showMarkTip(el,e);
 });
-root.addEventListener("pointerleave",function(){tip.classList.remove("show");});
+root.addEventListener("pointerleave",function(){
+tip.classList.remove("show");
+if(xLine)xLine.setAttribute("opacity","0");
+});
 })();`;
 
 function tipAttrs(title: string, seriesName: string | null, value: string, color: string): string {
@@ -289,15 +459,22 @@ function labelsRotate(labels: readonly string[]): boolean {
   return labels.length > 8 || labels.some((l) => l.length > 8);
 }
 
+function hasRightAxis(spec: ChartSpecInfo): boolean {
+  return spec.series.some((s) => s.yAxis === "right");
+}
+
 function axisFrame(spec: ChartSpecInfo, overrides?: { left?: number; right?: number; rotateX?: boolean }): Frame {
   const width = chartWidth(spec);
   const height = chartHeight(spec);
   const top = 12;
-  const rotateX = overrides?.rotateX ?? (spec.type !== "scatter" && labelsRotate(spec.labels));
+  const rotateX =
+    overrides?.rotateX ??
+    (spec.type !== "scatter" && spec.type !== "bubble" && spec.type !== "hexbin" && labelsRotate(spec.labels));
   const bottom = (rotateX ? 60 : 34) + (spec.xLabel !== null ? 20 : 0);
   const baseLeft = width < 400 ? 40 : 50;
   const left = overrides?.left ?? baseLeft + (spec.yLabel !== null ? 14 : 0);
-  const right = overrides?.right ?? 14;
+  const defaultRight = hasRightAxis(spec) ? (width < 400 ? 44 : 54) + (spec.y2Label ? 14 : 0) : 14;
+  const right = overrides?.right ?? defaultRight;
   return {
     width,
     height,
@@ -309,7 +486,7 @@ function axisFrame(spec: ChartSpecInfo, overrides?: { left?: number; right?: num
 }
 
 function y(v: number, scale: Scale, f: Frame): number {
-  return f.top + f.plotH * (1 - (v - scale.min) / (scale.max - scale.min));
+  return f.top + f.plotH * (1 - scaleRatio(v, scale));
 }
 
 function xTickText(l: string): string {
@@ -332,9 +509,29 @@ function yTicksSvg(scale: Scale, f: Frame, showGrid = true): string {
   return parts.join("");
 }
 
+function y2TicksSvg(scale: Scale, f: Frame): string {
+  const rx = f.left + f.plotW;
+  const parts: string[] = [
+    `<line x1="${r2(rx)}" y1="${f.top}" x2="${r2(rx)}" y2="${f.top + f.plotH}" stroke="var(--border)" opacity="0.65"/>`,
+  ];
+  for (const t of scale.ticks) {
+    const py = y(t, scale, f);
+    parts.push(
+      `<text x="${r2(rx + 7)}" y="${r2(py + 3.5)}" text-anchor="start" font-size="10.5" fill="var(--muted-foreground)">${esc(tick(t))}</text>`,
+    );
+  }
+  return parts.join("");
+}
+
 function yLabelSvg(spec: ChartSpecInfo, f: Frame): string {
   if (spec.yLabel === null) return "";
   return `<text transform="translate(12 ${r2(f.top + f.plotH / 2)}) rotate(-90)" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${esc(spec.yLabel.slice(0, 40))}</text>`;
+}
+
+function y2LabelSvg(spec: ChartSpecInfo, f: Frame): string {
+  const label = spec.y2Label ?? (spec.y2Unit || null);
+  if (!label) return "";
+  return `<text transform="translate(${r2(f.width - 10)} ${r2(f.top + f.plotH / 2)}) rotate(90)" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${esc(label.slice(0, 40))}</text>`;
 }
 
 function xLabelSvg(spec: ChartSpecInfo, f: Frame): string {
@@ -342,12 +539,15 @@ function xLabelSvg(spec: ChartSpecInfo, f: Frame): string {
   return `<text x="${f.left + f.plotW / 2}" y="${f.height - 5}" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${esc(spec.xLabel.slice(0, 60))}</text>`;
 }
 
-/** Value labels under the plot, rotated when there are many or long ones. */
+/** Value labels under the plot, rotated when long and thinned when dense so they never collide. */
 function xTicksSvg(positions: readonly number[], labels: readonly string[], f: Frame): string {
   const rotate = labelsRotate(labels);
   const baseline = f.top + f.plotH;
-  return labels
-    .map((l, i) => {
+  const maxTicks = Math.max(2, Math.floor(f.plotW / (rotate ? 38 : 60)));
+  const shown = selectTickIndices(labels.length, maxTicks);
+  return shown
+    .map((i) => {
+      const l = labels[i] ?? "";
       const x = positions[i] ?? f.left;
       if (rotate) {
         return `<text transform="translate(${r2(x)},${baseline + 14}) rotate(-30)" text-anchor="end" font-size="10" fill="var(--muted-foreground)">${xTickText(l)}</text>`;
@@ -355,6 +555,87 @@ function xTicksSvg(positions: readonly number[], labels: readonly string[], f: F
       return `<text x="${r2(x)}" y="${baseline + 16}" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${xTickText(l)}</text>`;
     })
     .join("");
+}
+
+/** Reference lines (horizontal y, vertical x) and reference bands (yMin..yMax). */
+function annotationsSvg(
+  annotations: readonly ChartAnnotationSpec[] | undefined,
+  f: Frame,
+  leftScale: Scale,
+  rightScale: Scale | null,
+  xResolve?: (xVal: string | number) => number | null,
+): string {
+  if (!annotations || annotations.length === 0) return "";
+  const parts: string[] = [];
+  for (const ann of annotations) {
+    const col = ann.tone ? TONE_VAR[ann.tone] : "var(--warning)";
+    const scale = ann.yAxis === "right" && rightScale ? rightScale : leftScale;
+    const dash = ann.dashed === false ? "" : ' stroke-dasharray="5 4"';
+    if (ann.yMin !== undefined && ann.yMax !== undefined && Number.isFinite(ann.yMin) && Number.isFinite(ann.yMax)) {
+      const yTop = clamp(y(Math.max(ann.yMin, ann.yMax), scale, f), f.top, f.top + f.plotH);
+      const yBot = clamp(y(Math.min(ann.yMin, ann.yMax), scale, f), f.top, f.top + f.plotH);
+      parts.push(
+        `<rect x="${f.left}" y="${r2(yTop)}" width="${r2(f.plotW)}" height="${r2(Math.max(1, yBot - yTop))}" fill="${col}" fill-opacity="0.12" stroke="none"/>`,
+      );
+      if (ann.label) {
+        parts.push(
+          `<text x="${r2(f.left + f.plotW - 6)}" y="${r2(yTop + 12)}" text-anchor="end" font-size="10" font-weight="600" fill="${col}">${esc(ann.label)}</text>`,
+        );
+      }
+    }
+    if (ann.y !== undefined && Number.isFinite(ann.y)) {
+      const py = y(ann.y, scale, f);
+      if (py >= f.top - 2 && py <= f.top + f.plotH + 2) {
+        parts.push(
+          `<line x1="${f.left}" y1="${r2(py)}" x2="${f.left + f.plotW}" y2="${r2(py)}" stroke="${col}" stroke-width="1.5"${dash} opacity="0.9"/>`,
+        );
+        if (ann.label) {
+          parts.push(
+            `<text x="${r2(f.left + f.plotW - 4)}" y="${r2(Math.max(f.top + 10, py - 4))}" text-anchor="end" font-size="10" font-weight="600" fill="${col}">${esc(ann.label)}</text>`,
+          );
+        }
+      }
+    }
+    if (ann.x !== undefined && xResolve) {
+      const px = xResolve(ann.x);
+      if (px !== null && px >= f.left - 2 && px <= f.left + f.plotW + 2) {
+        parts.push(
+          `<line x1="${r2(px)}" y1="${f.top}" x2="${r2(px)}" y2="${f.top + f.plotH}" stroke="${col}" stroke-width="1.5"${dash} opacity="0.9"/>`,
+        );
+        if (ann.label) {
+          parts.push(
+            `<text x="${r2(px + 4)}" y="${r2(f.top + 11)}" text-anchor="start" font-size="10" font-weight="600" fill="${col}">${esc(ann.label)}</text>`,
+          );
+        }
+      }
+    }
+  }
+  return parts.join("");
+}
+
+/** Draws a dashed linear regression trendline with R^2 label. */
+function trendlineOverlaySvg(
+  pts: readonly { readonly x: number; readonly y: number }[],
+  xToPx: (v: number) => number,
+  yToPx: (v: number) => number,
+  color: string,
+  f: Frame,
+): string {
+  const reg = linearRegression(pts);
+  if (!reg) return "";
+  const xs = pts.map((p) => p.x);
+  const x0 = Math.min(...xs);
+  const x1 = Math.max(...xs);
+  if (!(x1 > x0)) return "";
+  const px0 = clamp(xToPx(x0), f.left, f.left + f.plotW);
+  const px1 = clamp(xToPx(x1), f.left, f.left + f.plotW);
+  const py0 = clamp(yToPx(reg.slope * x0 + reg.intercept), f.top, f.top + f.plotH);
+  const py1 = clamp(yToPx(reg.slope * x1 + reg.intercept), f.top, f.top + f.plotH);
+  const r2Txt = `R² = ${reg.r2.toFixed(2)}`;
+  return (
+    `<line x1="${r2(px0)}" y1="${r2(py0)}" x2="${r2(px1)}" y2="${r2(py1)}" stroke="${color}" stroke-width="1.6" stroke-dasharray="6 4" opacity="0.85"/>` +
+    `<text x="${r2(Math.min(f.left + f.plotW - 4, px1 - 4))}" y="${r2(Math.max(f.top + 11, py1 - 5))}" text-anchor="end" font-size="10" font-weight="600" fill="${color}">${esc(r2Txt)}</text>`
+  );
 }
 
 interface Pt {
@@ -393,7 +674,7 @@ function lineRuns(values: readonly (number | null)[], positions: readonly number
   const runs: Pt[][] = [];
   let run: Pt[] = [];
   values.forEach((v, i) => {
-    if (v === null || !Number.isFinite(v)) {
+    if (v === null || !Number.isFinite(v) || (scale.log && v <= 0)) {
       if (run.length > 0) runs.push(run);
       run = [];
       return;
@@ -404,68 +685,145 @@ function lineRuns(values: readonly (number | null)[], positions: readonly number
   return runs;
 }
 
-function scaleFor(extremes: readonly number[], zero: boolean): Scale {
-  const finite = extremes.filter((v) => Number.isFinite(v));
-  if (finite.length === 0) return niceScale(0, 1, 4, zero);
-  return niceScale(Math.min(...finite), Math.max(...finite), 4, zero);
+function scaleFor(
+  extremes: readonly number[],
+  zero: boolean,
+  opts?: { min?: number; max?: number; log?: boolean },
+): Scale {
+  return buildAxisScale(extremes, {
+    zero,
+    log: opts?.log === true,
+    min: opts?.min,
+    max: opts?.max,
+  });
 }
 
-/** Bar (vertical), line and area share one frame: ticks, then marks, then labels. */
-function lineOrBarSvg(spec: ChartSpecInfo): string {
+function safeJsonScript(id: string, payload: unknown): string {
+  const json = JSON.stringify(payload).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+  return `<script type="application/json" id="${id}">${json}</script>`;
+}
+
+/** Bar (vertical), line, area, and combo charts with optional dual Y-axis, confidence bands, annotations, and crosshair. */
+function lineOrBarSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string } {
   const f = axisFrame(spec);
   const count = spec.labels.length;
-  if (count === 0) return noDataSvg(spec);
-  const flat = spec.series.map((s) => s.values);
+  if (count === 0) return { svgMarkup: noDataSvg(spec), extraHtml: "" };
 
-  // Stacking rewrites the drawn extent (sums, not single values) and the fills.
-  const stacked = spec.stacked && (spec.type === "bar" || spec.type === "area");
-  const grid = stacked ? stackSeries(flat) : null;
-  const scale: Scale = (() => {
-    if (!grid) return scaleFor(flat.flat().filter((v): v is number => v !== null), spec.type === "bar");
-    const stackExtremes: number[] = [0];
-    for (let i = 0; i < count; i++) {
-      let up = 0;
-      let down = 0;
-      for (let si = 0; si < spec.series.length; si++) {
-        const seg: Segment | null = grid[si]?.[i] ?? null;
-        if (!seg) continue;
-        up = Math.max(up, seg.to);
-        down = Math.min(down, seg.from);
-      }
-      stackExtremes.push(up, down);
+  const defaultKind: "bar" | "line" | "area" =
+    spec.type === "bar" ? "bar" : spec.type === "area" ? "area" : "line";
+  const seriesKinds = spec.series.map((s) => s.type ?? defaultKind);
+  const hasBars = seriesKinds.some((k) => k === "bar");
+  const isCombo = new Set(seriesKinds).size > 1;
+  const dualAxis = hasRightAxis(spec);
+
+  const leftIndices = spec.series.map((_, i) => i).filter((i) => spec.series[i]!.yAxis !== "right");
+  const rightIndices = spec.series.map((_, i) => i).filter((i) => spec.series[i]!.yAxis === "right");
+
+  const stacked = spec.stacked && !isCombo && !dualAxis && (spec.type === "bar" || spec.type === "area");
+  const grid = stacked ? stackSeries(spec.series.map((s) => s.values)) : null;
+
+  const collectValues = (indices: readonly number[]): number[] => {
+    const out: number[] = [];
+    for (const si of indices) {
+      const s = spec.series[si]!;
+      for (const v of s.values) if (v !== null && Number.isFinite(v)) out.push(v);
+      if (s.lower) for (const v of s.lower) if (v !== null && Number.isFinite(v)) out.push(v);
+      if (s.upper) for (const v of s.upper) if (v !== null && Number.isFinite(v)) out.push(v);
     }
-    return scaleFor(stackExtremes, true);
+    return out;
+  };
+
+  const leftScale: Scale = (() => {
+    if (grid) {
+      const stackExtremes: number[] = [0];
+      for (let i = 0; i < count; i++) {
+        let up = 0;
+        let down = 0;
+        for (let si = 0; si < spec.series.length; si++) {
+          const seg: Segment | null = grid[si]?.[i] ?? null;
+          if (!seg) continue;
+          up = Math.max(up, seg.to);
+          down = Math.min(down, seg.from);
+        }
+        stackExtremes.push(up, down);
+      }
+      return scaleFor(stackExtremes, true, {
+        min: spec.yMin,
+        max: spec.yMax,
+        log: spec.yScale === "log",
+      });
+    }
+    const vals = collectValues(leftIndices.length > 0 ? leftIndices : spec.series.map((_, i) => i));
+    const leftHasBars = leftIndices.some((i) => seriesKinds[i] === "bar");
+    return scaleFor(vals, leftHasBars && spec.yScale !== "log", {
+      min: spec.yMin,
+      max: spec.yMax,
+      log: spec.yScale === "log",
+    });
   })();
+
+  const rightScale: Scale | null = dualAxis
+    ? scaleFor(collectValues(rightIndices), rightIndices.some((i) => seriesKinds[i] === "bar") && spec.y2Scale !== "log", {
+        min: spec.y2Min,
+        max: spec.y2Max,
+        log: spec.y2Scale === "log",
+      })
+    : null;
+
+  const scaleOf = (si: number): Scale => (spec.series[si]!.yAxis === "right" && rightScale ? rightScale : leftScale);
+  const unitOf = (si: number): string =>
+    spec.series[si]!.yAxis === "right" ? (spec.y2Unit ?? "") : spec.unit;
 
   const positions: number[] = [];
   for (let i = 0; i < count; i++) {
     positions.push(
-      spec.type === "bar"
+      hasBars
         ? f.left + (f.plotW / count) * (i + 0.5)
         : f.left + (count === 1 ? f.plotW / 2 : (f.plotW * i) / (count - 1)),
     );
   }
 
   const showGrid = spec.showGrid !== false;
-  const parts: string[] = [yTicksSvg(scale, f, showGrid)];
+  const parts: string[] = [yTicksSvg(leftScale, f, showGrid)];
+  if (rightScale) parts.push(y2TicksSvg(rightScale, f));
 
-  if (spec.type === "bar") {
+  // Resolve X annotation by label text or numeric index.
+  const resolveX = (xVal: string | number): number | null => {
+    if (typeof xVal === "number" && xVal >= 0 && xVal < positions.length) return positions[Math.round(xVal)] ?? null;
+    const idx = spec.labels.findIndex((l) => l === String(xVal));
+    return idx >= 0 ? (positions[idx] ?? null) : null;
+  };
+
+  // Render reference bands behind marks, lines on top later.
+  const bandAnns = spec.annotations?.filter((a) => a.yMin !== undefined && a.yMax !== undefined);
+  const lineAnns = spec.annotations?.filter((a) => a.y !== undefined || a.x !== undefined);
+  if (bandAnns && bandAnns.length > 0) {
+    parts.push(annotationsSvg(bandAnns, f, leftScale, rightScale, resolveX));
+  }
+
+  // 1) Bar series (stacked or grouped)
+  const barIndices = spec.series.map((_, i) => i).filter((i) => seriesKinds[i] === "bar");
+  if (barIndices.length > 0) {
     const slot = f.plotW / count;
-    if (grid) {
+    if (grid && spec.type === "bar") {
       const groupW = Math.min(72, Math.max(6, slot * 0.66));
       spec.series.forEach((s, si) => {
         const col = seriesColor(spec.series, si);
         const op = seriesFillOpacity(s, opacityOf(si));
+        const sc = scaleOf(si);
+        const sUnit = unitOf(si);
+        const segParts: string[] = [];
         (grid[si] ?? []).forEach((seg, i) => {
           if (!seg) return;
-          const topY = y(seg.to, scale, f);
-          const bottomY = y(seg.from, scale, f);
+          const topY = y(seg.to, sc, f);
+          const bottomY = y(seg.from, sc, f);
           const own = s.values[i] ?? seg.to - seg.from;
-          const tip = tipAttrs(spec.labels[i] ?? "", s.name, printed(own, spec.unit), col);
-          parts.push(
+          const tip = tipAttrs(spec.labels[i] ?? "", s.name, printed(own, sUnit), col);
+          segParts.push(
             `<rect x="${r2(positions[i]! - groupW / 2)}" y="${r2(topY)}" width="${r2(groupW)}" height="${r2(Math.max(2, bottomY - topY))}" ${rect(seg.outer ? 3 : 0)} fill="${col}" fill-opacity="${r2(op)}"${tip}/>`,
           );
         });
+        parts.push(`<g data-series-idx="${si}">${segParts.join("")}</g>`);
       });
       if (spec.showValues && count <= 14) {
         for (let i = 0; i < count; i++) {
@@ -478,104 +836,173 @@ function lineOrBarSvg(spec: ChartSpecInfo): string {
               if (v > 0) up += v;
             }
           });
-          if (up > 0) parts.push(valueMark(positions[i]!, y(Math.max(up, net), scale, f), net, spec.unit));
+          if (up > 0) parts.push(valueMark(positions[i]!, y(Math.max(up, net), leftScale, f), net, spec.unit));
         }
       }
     } else {
       const groupW = Math.min(72, Math.max(6, slot * 0.8));
-      const gap = spec.series.length > 1 ? 2 : 0;
-      const barW = Math.max(2, (groupW - gap * (spec.series.length - 1)) / Math.max(1, spec.series.length));
-      spec.series.forEach((s, si) => {
+      const gap = barIndices.length > 1 ? 2 : 0;
+      const barW = Math.max(2, (groupW - gap * (barIndices.length - 1)) / Math.max(1, barIndices.length));
+      barIndices.forEach((si, bPos) => {
+        const s = spec.series[si]!;
         const col = seriesColor(spec.series, si);
         const op = seriesFillOpacity(s, opacityOf(si));
+        const sc = scaleOf(si);
+        const sUnit = unitOf(si);
+        const baseVal = sc.log ? sc.min : 0;
+        const sParts: string[] = [];
         s.values.forEach((v, i) => {
-          if (v === null || !Number.isFinite(v)) return;
-          // Both signs draw: the rect spans zero to the value, whichever way it points.
-          const topY = y(Math.max(0, v), scale, f);
-          const bottomY = y(Math.min(0, v), scale, f);
-          const x = positions[i]! - groupW / 2 + si * (barW + gap);
-          const tip = tipAttrs(spec.labels[i] ?? "", s.name, printed(v, spec.unit), col);
-          parts.push(
-            `<rect x="${r2(x)}" y="${r2(topY)}" width="${r2(barW)}" height="${r2(Math.max(2, bottomY - topY))}" ${rect(3)} fill="${col}" fill-opacity="${r2(op)}"${tip}/>`,
+          if (v === null || !Number.isFinite(v) || (sc.log && v <= 0)) return;
+          const topY = y(Math.max(baseVal, v), sc, f);
+          const bottomY = y(Math.min(baseVal, v), sc, f);
+          const bx = positions[i]! - groupW / 2 + bPos * (barW + gap);
+          const tip = tipAttrs(spec.labels[i] ?? "", s.name, printed(v, sUnit), col);
+          sParts.push(
+            `<rect x="${r2(bx)}" y="${r2(topY)}" width="${r2(barW)}" height="${r2(Math.max(2, bottomY - topY))}" ${rect(3)} fill="${col}" fill-opacity="${r2(op)}"${tip}/>`,
           );
-          if (spec.showValues && count <= 12 && spec.series.length <= 2) {
-            const markY = v >= 0 ? topY : bottomY + 12;
-            parts.push(valueMark(positions[i]! - groupW / 2 + si * (barW + gap) + barW / 2, markY, v, spec.unit));
+          if (spec.showValues && count <= 12 && barIndices.length <= 2) {
+            const markY = v >= baseVal ? topY : bottomY + 12;
+            sParts.push(valueMark(bx + barW / 2, markY, v, sUnit));
           }
         });
+        parts.push(`<g data-series-idx="${si}">${sParts.join("")}</g>`);
       });
     }
-  } else {
-    // Line and area: fills first, then strokes, markers and labels.
-    const stackedArea = spec.type === "area" && grid !== null;
-    /** What series si draws at label i: its own value, or the running total it sits on. */
+  }
+
+  // 2) Line & Area series (including confidence bands + trendlines)
+  const lineIndices = spec.series.map((_, i) => i).filter((i) => seriesKinds[i] !== "bar");
+  if (lineIndices.length > 0) {
+    const stackedArea = spec.type === "area" && grid !== null && !isCombo;
     const plottedAt = (si: number, i: number): number | null =>
       stackedArea ? (grid?.[si]?.[i]?.to ?? null) : (spec.series[si]?.values[i] ?? null);
 
-    if (spec.type === "area") {
-      if (grid) {
-        // Stacked bands, bottom series first, each filled down to the one below it.
-        let previous: readonly (number | null)[] = spec.labels.map(() => 0);
-        spec.series.forEach((s, si) => {
-          const top: (number | null)[] = spec.labels.map((_, i) => plottedAt(si, i));
-          const op = seriesFillOpacity(s, opacityOf(si) * 0.5);
-          parts.push(bandFill(positions, top, previous, scale, f, seriesColor(spec.series, si), op));
-          previous = top;
-        });
-      } else {
-        const zeroY = y(0, scale, f);
-        spec.series.forEach((s, si) => {
-          const op = seriesFillOpacity(s, 0.16);
-          for (const run of lineRuns(s.values, positions, scale, f)) {
-            if (run.length < 2) continue;
-            const d = pathOf(run, spec.smooth);
-            parts.push(
-              `<path d="${d}L${r2(run[run.length - 1]!.x)},${r2(zeroY)}L${r2(run[0]!.x)},${r2(zeroY)}Z" fill="${seriesColor(spec.series, si)}" fill-opacity="${r2(op)}" stroke="none"/>`,
-            );
-          }
-        });
-      }
-    }
-
-    spec.series.forEach((s, si) => {
+    let prevStacked: readonly (number | null)[] = spec.labels.map(() => 0);
+    lineIndices.forEach((si) => {
+      const s = spec.series[si]!;
+      const kind = seriesKinds[si]!;
       const col = seriesColor(spec.series, si);
       const sw = seriesStrokeWidth(s);
       const dash = seriesDash(s);
       const pr = seriesPointRadius(s, 3);
-      // A stacked band's stroke follows its top, not the series' own values.
+      const sc = scaleOf(si);
+      const sUnit = unitOf(si);
+      const sParts: string[] = [];
+
+      // Confidence band (lower..upper)
+      if (s.lower && s.upper && s.lower.length > 0 && s.upper.length > 0) {
+        sParts.push(bandFill(positions, s.upper, s.lower, sc, f, col, seriesFillOpacity(s, 0.16)));
+      }
+
+      // Area fill
+      if (kind === "area") {
+        if (stackedArea) {
+          const top: (number | null)[] = spec.labels.map((_, i) => plottedAt(si, i));
+          const op = seriesFillOpacity(s, opacityOf(si) * 0.5);
+          sParts.push(bandFill(positions, top, prevStacked, sc, f, col, op));
+          prevStacked = top;
+        } else {
+          const zeroY = y(sc.log ? sc.min : 0, sc, f);
+          const op = seriesFillOpacity(s, 0.16);
+          for (const run of lineRuns(s.values, positions, sc, f)) {
+            if (run.length < 2) continue;
+            const d = pathOf(run, spec.smooth);
+            sParts.push(
+              `<path d="${d}L${r2(run[run.length - 1]!.x)},${r2(zeroY)}L${r2(run[0]!.x)},${r2(zeroY)}Z" fill="${col}" fill-opacity="${r2(op)}" stroke="none"/>`,
+            );
+          }
+        }
+      }
+
+      // Stroke
       const drawn = spec.labels.map((_, i) => plottedAt(si, i));
-      for (const run of lineRuns(drawn, positions, scale, f)) {
-        parts.push(
+      for (const run of lineRuns(drawn, positions, sc, f)) {
+        sParts.push(
           `<path d="${pathOf(run, spec.smooth)}" fill="none" stroke="${col}" stroke-width="${r2(sw)}"${dashAttr(dash)}/>`,
         );
       }
+
+      // Trendline on line series
+      if (spec.trendline && !stackedArea) {
+        const regPts: { x: number; y: number }[] = [];
+        drawn.forEach((v, i) => {
+          if (v !== null && Number.isFinite(v)) regPts.push({ x: i, y: v });
+        });
+        sParts.push(
+          trendlineOverlaySvg(
+            regPts,
+            (idx) => positions[Math.round(clamp(idx, 0, positions.length - 1))] ?? f.left,
+            (val) => y(val, sc, f),
+            col,
+            f,
+          ),
+        );
+      }
+
+      // Points & value labels
       drawn.forEach((v, i) => {
-        if (v === null || !Number.isFinite(v)) return;
+        if (v === null || !Number.isFinite(v) || (sc.log && v <= 0)) return;
         const cx = positions[i]!;
-        const cy = y(v, scale, f);
+        const cy = y(v, sc, f);
         const own = s.values[i];
-        const tipVal = own !== null && own !== undefined ? printed(own, spec.unit) : printed(v, spec.unit);
+        const tipVal = own !== null && own !== undefined ? printed(own, sUnit) : printed(v, sUnit);
         const tip = tipAttrs(spec.labels[i] ?? "", s.name, tipVal, col);
         if (pr > 0 && (drawn.length <= 20 || spec.showValues || s.pointRadius !== undefined)) {
-          parts.push(
+          sParts.push(
             `<circle cx="${r2(cx)}" cy="${r2(cy)}" r="${r2(pr)}" fill="${col}" stroke="var(--background)" stroke-width="1.5"/>`,
           );
         }
-        // Larger transparent hover target makes hovering points effortless even when dots are small or hidden.
         if (spec.tooltip !== false) {
-          parts.push(`<circle cx="${r2(cx)}" cy="${r2(cy)}" r="8" fill="transparent" stroke="none"${tip}/>`);
+          sParts.push(`<circle cx="${r2(cx)}" cy="${r2(cy)}" r="8" fill="transparent" stroke="none"${tip}/>`);
         }
-        if (spec.showValues && own !== null && own !== undefined && drawn.length <= 12 && spec.series.length <= 2) {
-          parts.push(valueMark(cx, cy - 2, own, spec.unit));
+        if (spec.showValues && own !== null && own !== undefined && drawn.length <= 12 && lineIndices.length <= 2) {
+          sParts.push(valueMark(cx, cy - 2, own, sUnit));
         }
       });
+
+      parts.push(`<g data-series-idx="${si}">${sParts.join("")}</g>`);
+    });
+  }
+
+  if (lineAnns && lineAnns.length > 0) {
+    parts.push(annotationsSvg(lineAnns, f, leftScale, rightScale, resolveX));
+  }
+
+  // Multi-series crosshair guide line
+  const enableCrosshair = spec.tooltip !== false && spec.crosshair !== false && count > 0;
+  let extraHtml = "";
+  if (enableCrosshair) {
+    parts.push(
+      `<line id="g-crosshair" class="g-crosshair" x1="${f.left}" y1="${f.top}" x2="${f.left}" y2="${f.top + f.plotH}" stroke="var(--foreground)" stroke-width="1" opacity="0"/>`,
+    );
+    extraHtml = safeJsonScript("g-crosshair-data", {
+      w: f.width,
+      h: f.height,
+      left: f.left,
+      top: f.top,
+      plotW: f.plotW,
+      plotH: f.plotH,
+      positions: positions.map((p) => Math.round(p * 100) / 100),
+      labels: spec.labels,
+      stacked,
+      unit: spec.unit,
+      series: spec.series.map((s, si) => {
+        const sUnit = unitOf(si);
+        return {
+          name: s.name,
+          color: seriesColor(spec.series, si),
+          raw: s.values,
+          txt: s.values.map((v) => (v !== null && Number.isFinite(v) ? printed(v, sUnit) : null)),
+        };
+      }),
     });
   }
 
   parts.push(xTicksSvg(positions, spec.labels, f));
   parts.push(xLabelSvg(spec, f));
   parts.push(yLabelSvg(spec, f));
-  return svg(parts.join(""), f.width, f.height, spec.title);
+  if (rightScale) parts.push(y2LabelSvg(spec, f));
+  return { svgMarkup: svg(parts.join(""), f.width, f.height, spec.title), extraHtml };
 }
 
 function rect(rx: number): string {
@@ -700,14 +1127,36 @@ function hbarSvg(spec: ChartSpecInfo): string {
   return svg(parts.join(""), f.width, f.height, spec.title);
 }
 
-function scatterSvg(spec: ChartSpecInfo): string {
+/** Pointy-top hexagon SVG polygon points centered at (cx, cy) with radius r. */
+function hexPolygonPoints(cx: number, cy: number, r: number): string {
+  const pts: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const angle = (Math.PI / 180) * (60 * i - 30);
+    pts.push(`${r2(cx + r * Math.cos(angle))},${r2(cy + r * Math.sin(angle))}`);
+  }
+  return pts.join(" ");
+}
+
+/** Scatter, Bubble (3rd dim `sizes`), and Hexbin (2D density) with optional y=x identity line & OLS regression. */
+function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string } {
   const f = axisFrame(spec);
   const xs = spec.labels.map((l, i) => numericValue(l) ?? i);
   const points = scatterPoints(xs, spec.series.map((s) => s.values));
-  if (points.length === 0) return noDataSvg(spec);
-  const sx = scaleFor(points.map((p) => p.x), true);
-  const sy = scaleFor(points.map((p) => p.y), false);
-  const xpx = (v: number) => f.left + ((v - sx.min) / (sx.max - sx.min)) * f.plotW;
+  if (points.length === 0) return { svgMarkup: noDataSvg(spec), extraHtml: "" };
+
+  const useXLog = spec.xScale === "log";
+  const useYLog = spec.yScale === "log";
+  const sx = scaleFor(
+    points.map((p) => p.x),
+    !useXLog && !spec.identityLine,
+    { log: useXLog },
+  );
+  const sy = scaleFor(
+    points.map((p) => p.y),
+    false,
+    { min: spec.yMin, max: spec.yMax, log: useYLog },
+  );
+  const xpx = (v: number) => f.left + scaleRatio(v, sx) * f.plotW;
   const ypx = (v: number) => y(v, sy, f);
 
   const showGrid = spec.showGrid !== false;
@@ -723,36 +1172,344 @@ function scatterSvg(spec: ChartSpecInfo): string {
       `<text x="${r2(px)}" y="${f.top + f.plotH + 16}" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${esc(tick(t))}</text>`,
     );
   }
-  // The zero line only when zero is on the axis the dots are drawn against.
-  if (sy.min <= 0 && sy.max >= 0) {
+
+  // Reference bands behind marks
+  const bandAnns = spec.annotations?.filter((a) => a.yMin !== undefined && a.yMax !== undefined);
+  const lineAnns = spec.annotations?.filter((a) => a.y !== undefined || a.x !== undefined);
+  const resolveScatterX = (xVal: string | number): number | null => {
+    const num = numericValue(xVal);
+    return num !== null ? xpx(num) : null;
+  };
+  if (bandAnns && bandAnns.length > 0) {
+    parts.push(annotationsSvg(bandAnns, f, sy, null, resolveScatterX));
+  }
+
+  if (!useYLog && sy.min <= 0 && sy.max >= 0) {
     const axisY = ypx(0);
     parts.push(
       `<line x1="${f.left}" y1="${r2(axisY)}" x2="${f.left + f.plotW}" y2="${r2(axisY)}" stroke="var(--border)" opacity="0.9"/>`,
     );
   }
-  points.forEach((p) => {
-    const s = spec.series[p.series];
-    const col = seriesColor(spec.series, p.series);
-    const pr = s ? seriesPointRadius(s, 4) : 4;
-    const op = s ? seriesFillOpacity(s, opacityOf(p.series)) : opacityOf(p.series);
-    const tip = tipAttrs(`x = ${formatNumber(p.x)}`, s?.name ?? null, printed(p.y, spec.unit), col);
-    parts.push(
-      `<circle cx="${r2(xpx(p.x))}" cy="${r2(ypx(p.y))}" r="${r2(Math.max(1.5, pr))}" fill="${col}" fill-opacity="${r2(op)}" stroke="var(--background)" stroke-width="1.5"${tip}/>`,
-    );
-    if (spec.showValues && points.length <= 24) {
-      parts.push(
-        `<text x="${r2(xpx(p.x) + 7)}" y="${r2(ypx(p.y) - 6)}" text-anchor="start" font-size="10" fill="var(--foreground)">${esc(printed(p.y, spec.unit))}</text>`,
+
+  // Clip plot region for hexes / diagonal / regression line
+  const clipId = "g-plot-clip";
+  parts.push(
+    `<defs><clipPath id="${clipId}"><rect x="${f.left}" y="${f.top}" width="${r2(f.plotW)}" height="${r2(f.plotH)}"/></clipPath></defs>`,
+  );
+
+  // 1) Marks: hexbin OR bubble/scatter points
+  if (spec.type === "hexbin") {
+    const hexR = Math.max(8, Math.min(22, Math.round(Math.min(f.plotW, f.plotH) / Math.max(8, spec.bins ?? 14))));
+    const pxPoints = points.map((p) => ({ px: xpx(p.x), py: ypx(p.y), x: p.x, y: p.y }));
+    const cells = hexbinPoints(pxPoints, hexR);
+    const maxCount = Math.max(1, ...cells.map((c) => c.count));
+    const hexParts: string[] = [];
+    for (const c of cells) {
+      const ratio = c.count / maxCount;
+      const op = 0.18 + ratio * 0.82;
+      const tip = tipAttrs(
+        `x ≈ ${formatNumber(Number(c.meanX.toPrecision(3)))}, y ≈ ${formatNumber(Number(c.meanY.toPrecision(3)))}`,
+        "Density",
+        `${c.count} pts`,
+        "#3b82f6",
+      );
+      hexParts.push(
+        `<polygon points="${hexPolygonPoints(c.cx, c.cy, hexR - 0.8)}" fill="#3b82f6" fill-opacity="${r2(op)}" stroke="var(--card)" stroke-width="0.9"${tip}/>`,
+      );
+      if (spec.showValues && hexR >= 12) {
+        hexParts.push(
+          `<text x="${r2(c.cx)}" y="${r2(c.cy + 3.5)}" text-anchor="middle" font-size="9.5" fill="${ratio > 0.55 ? "#ffffff" : "var(--foreground)"}">${c.count}</text>`,
+        );
+      }
+    }
+    parts.push(`<g clip-path="url(#${clipId})">${hexParts.join("")}</g>`);
+  } else {
+    // Bubble size scaling across all series that have `sizes`
+    const allSizes = spec.series
+      .flatMap((s) => s.sizes ?? [])
+      .filter((v): v is number => v !== null && Number.isFinite(v) && v > 0);
+    const minSize = allSizes.length > 0 ? Math.min(...allSizes) : 1;
+    const maxSize = allSizes.length > 0 ? Math.max(...allSizes) : 1;
+    const bubbleR = (raw: number | null | undefined, fallback: number): number => {
+      if (raw === null || raw === undefined || !Number.isFinite(raw) || raw <= 0) return fallback;
+      if (maxSize <= minSize) return 10;
+      const t = Math.sqrt((raw - minSize) / (maxSize - minSize));
+      return 4 + t * 18;
+    };
+
+    const bySeries = new Map<number, string[]>();
+    points.forEach((p) => {
+      const s = spec.series[p.series];
+      const col = seriesColor(spec.series, p.series);
+      const basePr = s ? seriesPointRadius(s, spec.type === "bubble" ? 6 : 4) : 4;
+      const sizeVal = s?.sizes?.[p.index];
+      const pr = spec.type === "bubble" || sizeVal !== undefined ? bubbleR(sizeVal, basePr) : basePr;
+      const op = s ? seriesFillOpacity(s, spec.type === "bubble" ? 0.65 : opacityOf(p.series)) : opacityOf(p.series);
+      const sizeTxt =
+        sizeVal !== null && sizeVal !== undefined && Number.isFinite(sizeVal) ? ` · size ${formatNumber(sizeVal)}` : "";
+      const tip = tipAttrs(`x = ${formatNumber(p.x)}`, s?.name ?? null, `${printed(p.y, spec.unit)}${sizeTxt}`, col);
+      const bucket = bySeries.get(p.series) ?? [];
+      bucket.push(
+        `<circle cx="${r2(xpx(p.x))}" cy="${r2(ypx(p.y))}" r="${r2(Math.max(1.5, pr))}" fill="${col}" fill-opacity="${r2(op)}" stroke="var(--background)" stroke-width="1.4"${tip}/>`,
+      );
+      if (spec.showValues && points.length <= 24) {
+        bucket.push(
+          `<text x="${r2(xpx(p.x) + pr + 4)}" y="${r2(ypx(p.y) - 4)}" text-anchor="start" font-size="10" fill="var(--foreground)">${esc(printed(p.y, spec.unit))}</text>`,
+        );
+      }
+      bySeries.set(p.series, bucket);
+    });
+    for (const [si, items] of bySeries.entries()) {
+      parts.push(`<g data-series-idx="${si}">${items.join("")}</g>`);
+    }
+  }
+
+  // 2) Identity line y = x (great for ML y_true vs y_pred!)
+  const overlayParts: string[] = [];
+  if (spec.identityLine) {
+    const lo = Math.max(sx.min, sy.min);
+    const hi = Math.min(sx.max, sy.max);
+    if (hi > lo) {
+      const x1 = xpx(lo);
+      const y1 = ypx(lo);
+      const x2 = xpx(hi);
+      const y2 = ypx(hi);
+      overlayParts.push(
+        `<line x1="${r2(x1)}" y1="${r2(y1)}" x2="${r2(x2)}" y2="${r2(y2)}" stroke="var(--muted-foreground)" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.85"/>`,
+        `<text x="${r2(x2 - 4)}" y="${r2(Math.max(f.top + 12, y2 + 12))}" text-anchor="end" font-size="10" font-weight="600" fill="var(--muted-foreground)">y = x</text>`,
       );
     }
+  }
+
+  // 3) Linear regression trendline (per series on scatter/bubble, or pooled on hexbin/single series)
+  let statsSummaryHtml = "";
+  if (spec.trendline) {
+    const pooled = spec.type === "hexbin" || spec.series.length === 1;
+    if (pooled) {
+      const reg = linearRegression(points);
+      if (reg) {
+        const x0 = sx.min;
+        const x1 = sx.max;
+        const px0 = xpx(x0);
+        const px1 = xpx(x1);
+        const py0 = ypx(reg.slope * x0 + reg.intercept);
+        const py1 = ypx(reg.slope * x1 + reg.intercept);
+        const regColor = spec.type === "hexbin" ? "#f97316" : seriesColor(spec.series, 0);
+        overlayParts.push(
+          `<line x1="${r2(px0)}" y1="${r2(py0)}" x2="${r2(px1)}" y2="${r2(py1)}" stroke="${regColor}" stroke-width="2" opacity="0.95"/>`,
+        );
+        const sign = reg.intercept >= 0 ? "+" : "−";
+        const eq = `y = ${reg.slope.toFixed(2)}x ${sign} ${Math.abs(reg.intercept).toFixed(2)}`;
+        const pills: string[] = [
+          `<span class="chip"><span class="dot" style="background:${regColor}"></span>Fit: ${esc(eq)} · R² = ${reg.r2.toFixed(3)}</span>`,
+        ];
+        if (spec.identityLine) {
+          const m = predictionMetrics(points);
+          if (m) {
+            const biasSign = m.bias >= 0 ? "+" : "";
+            pills.push(
+              `<span class="chip">RMSE: ${esc(formatNumber(Number(m.rmse.toPrecision(3))))} · MAE: ${esc(formatNumber(Number(m.mae.toPrecision(3))))} · Bias: ${esc(biasSign + formatNumber(Number(m.bias.toPrecision(3))))}</span>`,
+            );
+          }
+        }
+        statsSummaryHtml = `<div class="g-legend" style="padding-top:4px">${pills.join("")}</div>`;
+      }
+    } else {
+      spec.series.forEach((_, si) => {
+        const sPts = points.filter((p) => p.series === si);
+        const col = seriesColor(spec.series, si);
+        overlayParts.push(
+          `<g data-series-idx="${si}">${trendlineOverlaySvg(sPts, xpx, ypx, col, f)}</g>`,
+        );
+      });
+    }
+  } else if (spec.identityLine) {
+    const m = predictionMetrics(points);
+    if (m) {
+      const biasSign = m.bias >= 0 ? "+" : "";
+      statsSummaryHtml = `<div class="g-legend" style="padding-top:4px"><span class="chip">y = x · RMSE: ${esc(formatNumber(Number(m.rmse.toPrecision(3))))} · MAE: ${esc(formatNumber(Number(m.mae.toPrecision(3))))} · Bias: ${esc(biasSign + formatNumber(Number(m.bias.toPrecision(3))))}</span></div>`;
+    }
+  }
+
+  if (overlayParts.length > 0) {
+    parts.push(`<g clip-path="url(#${clipId})">${overlayParts.join("")}</g>`);
+  }
+
+  if (lineAnns && lineAnns.length > 0) {
+    parts.push(annotationsSvg(lineAnns, f, sy, null, resolveScatterX));
+  }
+
+  parts.push(xLabelSvg(spec, f));
+  parts.push(yLabelSvg(spec, f));
+  return { svgMarkup: svg(parts.join(""), f.width, f.height, spec.title), extraHtml: statsSummaryHtml };
+}
+
+/** Histogram: automatic or custom binning of raw numeric values. */
+function histogramSvg(spec: ChartSpecInfo): string {
+  const rawValues = spec.series.flatMap((s) => s.values);
+  const bins = histogramBins(rawValues, spec.bins);
+  if (bins.length === 0) return noDataSvg(spec);
+  const binLabels = bins.map((b) => b.label);
+  const f = axisFrame({ ...spec, labels: binLabels });
+  const scale = scaleFor(
+    bins.map((b) => b.count),
+    true,
+    { min: spec.yMin, max: spec.yMax, log: spec.yScale === "log" },
+  );
+  const showGrid = spec.showGrid !== false;
+  const parts: string[] = [yTicksSvg(scale, f, showGrid)];
+  const col = seriesColor(spec.series, 0);
+  const slot = f.plotW / bins.length;
+  const barW = Math.max(2, slot - 2);
+  const positions: number[] = [];
+
+  bins.forEach((b, i) => {
+    const bx = f.left + i * slot + 1;
+    positions.push(bx + barW / 2);
+    const topY = y(b.count, scale, f);
+    const baseY = y(scale.log ? scale.min : 0, scale, f);
+    const tip = tipAttrs(b.label, "Count", `${b.count}`, col);
+    parts.push(
+      `<rect x="${r2(bx)}" y="${r2(topY)}" width="${r2(barW)}" height="${r2(Math.max(1, baseY - topY))}" rx="2" ry="2" fill="${col}" fill-opacity="0.82"${tip}/>`,
+    );
+    if (spec.showValues && bins.length <= 16 && b.count > 0) {
+      parts.push(valueMark(bx + barW / 2, topY, b.count, ""));
+    }
   });
+
+  if (spec.annotations && spec.annotations.length > 0) {
+    parts.push(annotationsSvg(spec.annotations, f, scale, null));
+  }
+  parts.push(xTicksSvg(positions, binLabels, f));
+  parts.push(xLabelSvg(spec, f));
+  parts.push(yLabelSvg({ ...spec, yLabel: spec.yLabel ?? "Count" }, f));
+  return svg(parts.join(""), f.width, f.height, spec.title);
+}
+
+/** Tukey Boxplot: one box per series (showing min/max whiskers, Q1–Q3 box, median, mean, and outliers). */
+function boxplotSvg(spec: ChartSpecInfo): string {
+  const summaries = spec.series.map((s, si) => ({
+    name: s.name,
+    si,
+    stats: boxplotStats(s.values),
+  }));
+  const valid = summaries.filter((item): item is { name: string; si: number; stats: NonNullable<typeof item.stats> } => item.stats !== null);
+  if (valid.length === 0) return noDataSvg(spec);
+
+  const boxLabels = valid.map((v) => v.name);
+  const f = axisFrame({ ...spec, labels: boxLabels });
+  const allVals = valid.flatMap((v) => [v.stats.min, v.stats.max, ...v.stats.outliers]);
+  const scale = scaleFor(allVals, false, { min: spec.yMin, max: spec.yMax, log: spec.yScale === "log" });
+  const showGrid = spec.showGrid !== false;
+  const parts: string[] = [yTicksSvg(scale, f, showGrid)];
+  const slot = f.plotW / valid.length;
+  const boxW = Math.min(54, Math.max(14, slot * 0.48));
+  const positions: number[] = [];
+
+  valid.forEach((item, i) => {
+    const cx = f.left + slot * (i + 0.5);
+    positions.push(cx);
+    const st = item.stats;
+    const col = seriesColor(spec.series, item.si);
+    const yMinPx = y(st.min, scale, f);
+    const yQ1Px = y(st.q1, scale, f);
+    const yMedPx = y(st.median, scale, f);
+    const yQ3Px = y(st.q3, scale, f);
+    const yMaxPx = y(st.max, scale, f);
+    const yMeanPx = y(st.mean, scale, f);
+    const tip = tipAttrs(
+      item.name,
+      `n=${st.count}`,
+      `Med ${printed(st.median, spec.unit)} · Q1 ${formatNumber(Number(st.q1.toPrecision(3)))} · Q3 ${formatNumber(Number(st.q3.toPrecision(3)))}`,
+      col,
+    );
+    const capW = boxW * 0.45;
+    const gParts: string[] = [
+      // Whiskers
+      `<line x1="${r2(cx)}" y1="${r2(yMaxPx)}" x2="${r2(cx)}" y2="${r2(yQ3Px)}" stroke="${col}" stroke-width="1.5"/>`,
+      `<line x1="${r2(cx)}" y1="${r2(yQ1Px)}" x2="${r2(cx)}" y2="${r2(yMinPx)}" stroke="${col}" stroke-width="1.5"/>`,
+      `<line x1="${r2(cx - capW / 2)}" y1="${r2(yMaxPx)}" x2="${r2(cx + capW / 2)}" y2="${r2(yMaxPx)}" stroke="${col}" stroke-width="1.5"/>`,
+      `<line x1="${r2(cx - capW / 2)}" y1="${r2(yMinPx)}" x2="${r2(cx + capW / 2)}" y2="${r2(yMinPx)}" stroke="${col}" stroke-width="1.5"/>`,
+      // IQR Box
+      `<rect x="${r2(cx - boxW / 2)}" y="${r2(yQ3Px)}" width="${r2(boxW)}" height="${r2(Math.max(2, yQ1Px - yQ3Px))}" rx="3" fill="${col}" fill-opacity="0.28" stroke="${col}" stroke-width="1.8"${tip}/>`,
+      // Median line
+      `<line x1="${r2(cx - boxW / 2)}" y1="${r2(yMedPx)}" x2="${r2(cx + boxW / 2)}" y2="${r2(yMedPx)}" stroke="${col}" stroke-width="2.4"/>`,
+      // Mean diamond
+      `<circle cx="${r2(cx)}" cy="${r2(yMeanPx)}" r="2.8" fill="var(--card)" stroke="${col}" stroke-width="1.5"/>`,
+    ];
+    for (const out of st.outliers) {
+      const oy = y(out, scale, f);
+      const outTip = tipAttrs(item.name, "Outlier", printed(out, spec.unit), col);
+      gParts.push(`<circle cx="${r2(cx)}" cy="${r2(oy)}" r="3.2" fill="none" stroke="${col}" stroke-width="1.5"${outTip}/>`);
+    }
+    parts.push(`<g data-series-idx="${item.si}">${gParts.join("")}</g>`);
+  });
+
+  if (spec.annotations && spec.annotations.length > 0) {
+    parts.push(annotationsSvg(spec.annotations, f, scale, null));
+  }
+  parts.push(xTicksSvg(positions, boxLabels, f));
   parts.push(xLabelSvg(spec, f));
   parts.push(yLabelSvg(spec, f));
   return svg(parts.join(""), f.width, f.height, spec.title);
 }
 
-function axisSvg(spec: ChartSpecInfo): string {
-  if (spec.type === "bar" && spec.orientation === "horizontal") return hbarSvg(spec);
-  if (spec.type === "scatter") return scatterSvg(spec);
+/** Waterfall (bridge) chart: positive deltas in green, negative in red, Total/Net anchored at 0. */
+function waterfallSvg(spec: ChartSpecInfo): string {
+  const steps = waterfallSteps(spec.labels, spec.series[0]?.values ?? []);
+  if (steps.length === 0) return noDataSvg(spec);
+  const stepLabels = steps.map((s) => s.label);
+  const f = axisFrame({ ...spec, labels: stepLabels });
+  const scale = scaleFor(
+    steps.flatMap((s) => [s.start, s.end]),
+    true,
+    { min: spec.yMin, max: spec.yMax },
+  );
+  const showGrid = spec.showGrid !== false;
+  const parts: string[] = [yTicksSvg(scale, f, showGrid)];
+  const slot = f.plotW / steps.length;
+  const barW = Math.min(64, Math.max(10, slot * 0.62));
+  const positions: number[] = [];
+
+  steps.forEach((step, i) => {
+    const cx = f.left + slot * (i + 0.5);
+    positions.push(cx);
+    const y0 = y(Math.max(step.start, step.end), scale, f);
+    const y1 = y(Math.min(step.start, step.end), scale, f);
+    const col = step.isTotal ? "#3b82f6" : step.value >= 0 ? "var(--success)" : "var(--destructive)";
+    const sign = !step.isTotal && step.value > 0 ? "+" : "";
+    const tip = tipAttrs(step.label, step.isTotal ? "Total" : "Delta", `${sign}${printed(step.value, spec.unit)} (→ ${printed(step.end, spec.unit)})`, col);
+    parts.push(
+      `<rect x="${r2(cx - barW / 2)}" y="${r2(y0)}" width="${r2(barW)}" height="${r2(Math.max(2, y1 - y0))}" rx="3" fill="${col}" fill-opacity="0.88"${tip}/>`,
+    );
+    // Connector line to next bar
+    if (i < steps.length - 1) {
+      const nextCx = f.left + slot * (i + 1.5);
+      const cy = y(step.end, scale, f);
+      parts.push(
+        `<line x1="${r2(cx + barW / 2)}" y1="${r2(cy)}" x2="${r2(nextCx - barW / 2)}" y2="${r2(cy)}" stroke="var(--border)" stroke-dasharray="3 2"/>`,
+      );
+    }
+    if (spec.showValues && steps.length <= 14) {
+      parts.push(valueMark(cx, y0, step.value, spec.unit));
+    }
+  });
+
+  if (spec.annotations && spec.annotations.length > 0) {
+    parts.push(annotationsSvg(spec.annotations, f, scale, null));
+  }
+  parts.push(xTicksSvg(positions, stepLabels, f));
+  parts.push(xLabelSvg(spec, f));
+  parts.push(yLabelSvg(spec, f));
+  return svg(parts.join(""), f.width, f.height, spec.title);
+}
+
+function axisSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string } {
+  if (spec.type === "bar" && spec.orientation === "horizontal") return { svgMarkup: hbarSvg(spec), extraHtml: "" };
+  if (spec.type === "scatter" || spec.type === "bubble" || spec.type === "hexbin") return scatterSvg(spec);
+  if (spec.type === "histogram") return { svgMarkup: histogramSvg(spec), extraHtml: "" };
+  if (spec.type === "boxplot") return { svgMarkup: boxplotSvg(spec), extraHtml: "" };
+  if (spec.type === "waterfall") return { svgMarkup: waterfallSvg(spec), extraHtml: "" };
   return lineOrBarSvg(spec);
 }
 
@@ -955,10 +1712,11 @@ function heatmapSvg(spec: ChartSpecInfo): string {
   const gap = 3;
   const headerH = 20;
   const H = headerH + rows * (ch + gap) + (spec.xLabel !== null ? 42 : 34);
-  const maxVal = Math.max(
-    0,
-    ...spec.series.flatMap((s) => s.values.filter((v): v is number => v !== null && Number.isFinite(v))),
-  );
+  const allVals = spec.series.flatMap((s) => s.values.filter((v): v is number => v !== null && Number.isFinite(v)));
+  const minVal = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const maxVal = allVals.length > 0 ? Math.max(0, ...allVals) : 0;
+  const isDiverging = spec.diverging === true || minVal < 0;
+  const maxAbs = Math.max(Math.abs(minVal), Math.abs(maxVal), 0);
 
   const parts: string[] = [];
   spec.labels.forEach((l, ci) => {
@@ -979,30 +1737,68 @@ function heatmapSvg(spec: ChartSpecInfo): string {
         );
         return;
       }
-      const level = heatLevel(v, maxVal, 5);
-      const strong = level >= 4;
-      const tip = tipAttrs(spec.labels[ci] ?? "", s.name, printed(v, spec.unit), "var(--primary)");
-      parts.push(
-        `<rect x="${r2(cx)}" y="${ry}" width="${r2(cw)}" height="${ch}" rx="4" fill="${level === 0 ? "var(--muted)" : "var(--primary)"}" fill-opacity="${level === 0 ? 0.6 : HEAT_FILLS[level - 1]}" stroke="var(--border)" stroke-width="0.75"${tip}/>`,
-      );
-      if (spec.showValues) {
+      if (isDiverging) {
+        const d = divergingLevel(v, maxAbs);
+        const absD = Math.abs(d);
+        const col = d < 0 ? "#f43f5e" : d > 0 ? "#3b82f6" : "var(--muted)";
+        const op = absD === 0 ? 0.5 : 0.15 + absD * 0.85;
+        const strong = absD >= 0.6;
+        const tip = tipAttrs(spec.labels[ci] ?? "", s.name, printed(v, spec.unit), col);
         parts.push(
-          `<text x="${r2(cx + cw / 2)}" y="${r2(ry + ch / 2 + 3.5)}" text-anchor="middle" font-size="10.5" fill="${strong ? "var(--primary-foreground)" : "var(--foreground)"}">${esc(formatNumber(v))}</text>`,
+          `<rect x="${r2(cx)}" y="${ry}" width="${r2(cw)}" height="${ch}" rx="4" fill="${col}" fill-opacity="${r2(op)}" stroke="var(--border)" stroke-width="0.75"${tip}/>`,
         );
+        if (spec.showValues) {
+          parts.push(
+            `<text x="${r2(cx + cw / 2)}" y="${r2(ry + ch / 2 + 3.5)}" text-anchor="middle" font-size="10.5" fill="${strong ? "#ffffff" : "var(--foreground)"}">${esc(formatNumber(v))}</text>`,
+          );
+        }
+      } else {
+        const level = heatLevel(v, maxVal, 5);
+        const strong = level >= 4;
+        const tip = tipAttrs(spec.labels[ci] ?? "", s.name, printed(v, spec.unit), "var(--primary)");
+        parts.push(
+          `<rect x="${r2(cx)}" y="${ry}" width="${r2(cw)}" height="${ch}" rx="4" fill="${level === 0 ? "var(--muted)" : "var(--primary)"}" fill-opacity="${level === 0 ? 0.6 : HEAT_FILLS[level - 1]}" stroke="var(--border)" stroke-width="0.75"${tip}/>`,
+        );
+        if (spec.showValues) {
+          parts.push(
+            `<text x="${r2(cx + cw / 2)}" y="${r2(ry + ch / 2 + 3.5)}" text-anchor="middle" font-size="10.5" fill="${strong ? "var(--primary-foreground)" : "var(--foreground)"}">${esc(formatNumber(v))}</text>`,
+          );
+        }
       }
     });
   });
   // Color scale legend under the grid.
   const legendY = headerH + rows * (ch + gap) + 20;
-  parts.push(`<text x="${nameW - 6}" y="${legendY + 4}" text-anchor="end" font-size="10" fill="var(--muted-foreground)">0</text>`);
-  HEAT_FILLS.forEach((op, i) => {
+  if (isDiverging) {
     parts.push(
-      `<rect x="${r2(nameW + i * 26)}" y="${legendY - 5}" width="22" height="10" rx="2" fill="var(--primary)" fill-opacity="${op}"/>`,
+      `<text x="${nameW - 6}" y="${legendY + 4}" text-anchor="end" font-size="10" fill="var(--muted-foreground)">−${esc(formatNumber(maxAbs))}</text>`,
     );
-  });
-  parts.push(
-    `<text x="${r2(nameW + HEAT_FILLS.length * 26 + 8)}" y="${legendY + 4}" text-anchor="start" font-size="10" fill="var(--muted-foreground)">${esc(formatNumber(maxVal))}${spec.unit ? ` ${esc(spec.unit)}` : ""}</text>`,
-  );
+    const stops: readonly [string, number][] = [
+      ["#f43f5e", 0.95],
+      ["#f43f5e", 0.5],
+      ["var(--muted)", 0.6],
+      ["#3b82f6", 0.5],
+      ["#3b82f6", 0.95],
+    ];
+    stops.forEach(([col, op], i) => {
+      parts.push(
+        `<rect x="${r2(nameW + i * 26)}" y="${legendY - 5}" width="22" height="10" rx="2" fill="${col}" fill-opacity="${op}"/>`,
+      );
+    });
+    parts.push(
+      `<text x="${r2(nameW + stops.length * 26 + 8)}" y="${legendY + 4}" text-anchor="start" font-size="10" fill="var(--muted-foreground)">+${esc(formatNumber(maxAbs))}${spec.unit ? ` ${esc(spec.unit)}` : ""}</text>`,
+    );
+  } else {
+    parts.push(`<text x="${nameW - 6}" y="${legendY + 4}" text-anchor="end" font-size="10" fill="var(--muted-foreground)">0</text>`);
+    HEAT_FILLS.forEach((op, i) => {
+      parts.push(
+        `<rect x="${r2(nameW + i * 26)}" y="${legendY - 5}" width="22" height="10" rx="2" fill="var(--primary)" fill-opacity="${op}"/>`,
+      );
+    });
+    parts.push(
+      `<text x="${r2(nameW + HEAT_FILLS.length * 26 + 8)}" y="${legendY + 4}" text-anchor="start" font-size="10" fill="var(--muted-foreground)">${esc(formatNumber(maxVal))}${spec.unit ? ` ${esc(spec.unit)}` : ""}</text>`,
+    );
+  }
   if (spec.xLabel !== null) {
     parts.push(
       `<text x="${r2(nameW + (cols * (cw + gap)) / 2)}" y="${H - 4}" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">${esc(spec.xLabel.slice(0, 60))}</text>`,
@@ -1023,7 +1819,7 @@ function seriesLegend(series: readonly ChartSeriesSpec[], forceShow?: boolean): 
       const swatch = dash
         ? `<span class="line-swatch" style="border-top-color:${col};opacity:${opacityOf(i)}"></span>`
         : `<span class="dot" style="background:${col};opacity:${opacityOf(i)}"></span>`;
-      return `<span class="chip">${swatch}${esc(s.name)}</span>`;
+      return `<button type="button" class="chip" data-toggle-series="${i}" aria-pressed="true" title="Click to toggle, double-click to isolate">${swatch}${esc(s.name)}</button>`;
     })
     .join("");
   return `<div class="g-legend">${chips}</div>`;
@@ -1048,24 +1844,68 @@ function pieLegend(spec: ChartSpecInfo): string {
 
 /** One chart, drawn as SVG in the sandboxed iframe on web/desktop. */
 export function buildChartHtml(spec: ChartSpecInfo): string {
-  const body =
-    spec.type === "pie"
-      ? pieSvg(spec)
-      : spec.type === "funnel"
-        ? funnelSvg(spec)
-        : spec.type === "radar"
-          ? radarSvg(spec)
-          : spec.type === "heatmap"
-            ? heatmapSvg(spec)
-            : axisSvg(spec);
+  let body = "";
+  let extraHtml = "";
+  if (spec.type === "pie") {
+    body = pieSvg(spec);
+  } else if (spec.type === "funnel") {
+    body = funnelSvg(spec);
+  } else if (spec.type === "radar") {
+    body = radarSvg(spec);
+  } else if (spec.type === "heatmap") {
+    body = heatmapSvg(spec);
+  } else {
+    const res = axisSvg(spec);
+    body = res.svgMarkup;
+    extraHtml = res.extraHtml;
+  }
   const legend =
     spec.type === "pie"
       ? pieLegend(spec)
-      : spec.type === "funnel" || spec.type === "heatmap"
+      : spec.type === "funnel" ||
+          spec.type === "heatmap" ||
+          spec.type === "histogram" ||
+          spec.type === "waterfall" ||
+          spec.type === "hexbin"
         ? ""
         : seriesLegend(spec.series, spec.showLegend);
   // The title sits in HTML above the plot so it wraps and stays legible; the SVG keeps the same height.
   const title = spec.title === null ? "" : `<div class="g-title">${esc(spec.title)}</div>`;
-  const tooltip = spec.tooltip === false ? "" : `<div class="g-tip" id="g-tip" aria-hidden="true"></div><script>${TOOLTIP_SCRIPT}</script>`;
-  return `<div class="g-chart"><style>${CHART_CSS}</style>${title}${body}${legend}${tooltip}</div>`;
+  const needsScript = spec.tooltip !== false || legend.includes("data-toggle-series");
+  const tooltip =
+    spec.tooltip === false
+      ? needsScript
+        ? `<script>${TOOLTIP_SCRIPT}</script>`
+        : ""
+      : `<div class="g-tip" id="g-tip" aria-hidden="true"></div><script>${TOOLTIP_SCRIPT}</script>`;
+  return `<div class="g-chart"><style>${CHART_CSS}</style>${title}${body}${legend}${extraHtml}${tooltip}</div>`;
+}
+
+/**
+ * Extracts a standalone SVG string for download/PNG export, substituting CSS
+ * `var(--...)` references with concrete color values from `vars`.
+ */
+export function buildStandaloneChartSvg(spec: ChartSpecInfo, vars: Readonly<Record<string, string>> = {}): string {
+  const html = buildChartHtml({ ...spec, tooltip: false });
+  const match = html.match(/<svg[\s\S]*?<\/svg>/);
+  if (!match) return "";
+  const defaults: Record<string, string> = {
+    "--foreground": "#111827",
+    "--muted-foreground": "#6b7280",
+    "--background": "#ffffff",
+    "--card": "#ffffff",
+    "--border": "#e5e7eb",
+    "--muted": "#f3f4f6",
+    "--primary": "#3b82f6",
+    "--primary-foreground": "#ffffff",
+    "--success": "#10b981",
+    "--warning": "#f59e0b",
+    "--destructive": "#ef4444",
+    ...vars,
+  };
+  let svgStr = match[0].replace(/var\((--[a-z0-9-]+)\)/gi, (_, name: string) => defaults[name] ?? "#6b7280");
+  if (!svgStr.includes('xmlns="http://www.w3.org/2000/svg"')) {
+    svgStr = svgStr.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ');
+  }
+  return svgStr;
 }

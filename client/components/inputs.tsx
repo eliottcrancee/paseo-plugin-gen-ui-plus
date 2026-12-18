@@ -1,7 +1,7 @@
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { InlineMarkdown } from "../markdown";
 import React, { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { formMessage } from "../../shared/core/form";
 import type { Action, Scalar, UiNode, Value } from "../../shared/core/types";
 import {
@@ -337,18 +337,22 @@ export function Choice({ props }: { props: Props }) {
           flexDirection: "row",
           flexWrap: "wrap",
           gap: 6,
-          backgroundColor: theme.colors.surface2,
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
           padding: 4,
-          borderRadius: 8,
+          borderRadius: 10,
         }}
       >
         {options.map((opt, idx) => {
           const isThisOther = opt === otherOpt;
           const active = isThisOther ? isOtherActive : !otherSelected && binding.value === opt;
+          const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
           return (
             <Pressable
               key={idx}
               accessibilityRole="button"
+              accessibilityState={{ selected: active }}
               onPress={() => {
                 if (isThisOther) {
                   setOtherSelected(true);
@@ -358,21 +362,39 @@ export function Choice({ props }: { props: Props }) {
                   setValue(binding.name, opt);
                 }
               }}
-              style={{
-                flex: 1,
-                minWidth: 72,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 6,
-                backgroundColor: active ? theme.colors.accent : "transparent",
-                alignItems: "center",
+              style={(state) => {
+                const hovered = Boolean((state as { hovered?: boolean }).hovered);
+                return [
+                  {
+                    flex: 1,
+                    minWidth: 72,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: active
+                      ? theme.colors.accent
+                      : hovered
+                        ? `${theme.colors.accent}88`
+                        : theme.colors.border,
+                    backgroundColor: active
+                      ? theme.colors.accent
+                      : hovered
+                        ? theme.colors.surface2
+                        : theme.colors.surface0,
+                    opacity: state.pressed ? 0.84 : 1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  },
+                  webCursor as never,
+                ];
               }}
             >
               <Text
                 style={{
                   color: active ? theme.colors.accentForeground : theme.colors.foreground,
                   fontSize: 12.5,
-                  fontWeight: active ? "600" : "400",
+                  fontWeight: active ? "600" : "500",
                 }}
               >
                 {itemText(opt)}
@@ -1112,17 +1134,32 @@ export function Button({ props }: { props: Props }) {
             void run(actions);
           }
         }}
-        style={{
-          alignSelf: "flex-start",
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 12,
-          paddingVertical: 7,
-          borderRadius: 8,
-          backgroundColor: bg,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: otherOpen ? theme.colors.accent : variant === "secondary" ? theme.colors.border : bg,
+        style={(state) => {
+          const hovered = Boolean((state as { hovered?: boolean }).hovered);
+          const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
+          const isSecondary = variant === "secondary";
+          return [
+            {
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 13,
+              paddingVertical: 7,
+              borderRadius: 8,
+              backgroundColor: isSecondary ? (hovered ? theme.colors.surface1 : theme.colors.surface2) : bg,
+              borderWidth: 1,
+              borderColor: otherOpen
+                ? theme.colors.accent
+                : isSecondary
+                  ? hovered
+                    ? theme.colors.accent
+                    : theme.colors.border
+                  : bg,
+              opacity: state.pressed ? 0.82 : hovered && !isSecondary ? 0.92 : 1,
+            },
+            webCursor as never,
+          ];
         }}
       >
         {iconName ? <Icon name={iconName} size={14} color={fg} /> : null}
@@ -1229,6 +1266,7 @@ export function FollowUps({ props }: { props: Props }) {
   const { theme, run } = useUiRuntime();
   const prompts = followUpPrompts(props.prompts);
 
+  const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {prompts.map((prompt, idx) => (
@@ -1236,16 +1274,27 @@ export function FollowUps({ props }: { props: Props }) {
           key={idx}
           accessibilityRole="button"
           onPress={() => void run([{ kind: "action", type: "send", text: prompt }])}
-          style={{
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            borderRadius: 999,
-            backgroundColor: theme.colors.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
+          style={(state) => {
+            const hovered = Boolean((state as { hovered?: boolean }).hovered);
+            return [
+              {
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 11,
+                paddingVertical: 6,
+                borderRadius: 999,
+                backgroundColor: hovered ? theme.colors.surface1 : theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: hovered ? theme.colors.accent : theme.colors.border,
+                opacity: state.pressed ? 0.82 : 1,
+              },
+              webCursor as never,
+            ];
           }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{prompt}</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{prompt}</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>↗</Text>
         </Pressable>
       ))}
     </View>

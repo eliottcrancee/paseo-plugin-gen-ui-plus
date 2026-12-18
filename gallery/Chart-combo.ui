@@ -1,0 +1,16 @@
+Card("Revenue & Margin (Combo + Dual Y)", [
+  Chart(
+    "bar",
+    ["Q1", "Q2", "Q3", "Q4"],
+    {
+      Revenue: { values: [120, 148, 162, 195], type: "bar" },
+      Margin: { values: [18, 21, 20.5, 24], type: "line", yAxis: "right", tone: "warn", strokeWidth: 2.5 }
+    },
+    unit: "k$",
+    yLabel: "Revenue (k$)",
+    y2Label: "Margin (%)",
+    y2Unit: "%",
+    annotations: [{ y: 22, yAxis: "right", label: "Target 22%", tone: "good" }],
+    height: 260
+  )
+])

@@ -1,0 +1,11 @@
+Card("Prediction Error Distribution (Histogram)", [
+  Chart(
+    "histogram",
+    [],
+    [-2.4, -1.8, -1.5, -1.1, -0.9, -0.7, -0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.5, 0.6, 0.8, 1.1, 1.4, 1.9, 2.3],
+    xLabel: "Residual (y_pred - y_true)",
+    bins: 8,
+    showValues: true,
+    height: 250
+  )
+])

@@ -1,0 +1,19 @@
+Card("Forecast with 95% Confidence Band", [
+  Chart(
+    "line",
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun"],
+    {
+      Forecast: {
+        values: [100, 112, 125, 138, 152, 168],
+        lower: [94, 104, 114, 124, 135, 146],
+        upper: [106, 120, 136, 152, 169, 190]
+      }
+    },
+    smooth: true,
+    annotations: [
+      { yMin: 130, yMax: 160, label: "Target Zone", tone: "good" },
+      { x: "Mar", label: "Launch", tone: "info" }
+    ],
+    height: 260
+  )
+])

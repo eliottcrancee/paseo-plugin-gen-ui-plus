@@ -1,0 +1,14 @@
+Card("y_true vs y_pred (Scatter + Regression + y=x)", [
+  Chart(
+    "scatter",
+    [10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60],
+    {
+      XGBoost: [11.2, 14.8, 19.5, 26.1, 28.9, 34.0, 38.2, 43.1, 47.8, 52.0, 56.4]
+    },
+    xLabel: "y_true",
+    yLabel: "y_pred",
+    identityLine: true,
+    trendline: true,
+    height: 260
+  )
+])

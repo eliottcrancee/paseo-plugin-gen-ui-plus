@@ -1,6 +1,14 @@
 import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/react-native";
 import { InlineMarkdown } from "../markdown";
-import { buildChartHtml, CHART_TYPES, chartColor, normalizeLineDash, type ChartSpecInfo } from "../../shared/logic/chartHtml";
+import {
+  buildChartHtml,
+  buildStandaloneChartSvg,
+  CHART_TYPES,
+  chartColor,
+  normalizeLineDash,
+  type ChartAnnotationSpec,
+  type ChartSpecInfo,
+} from "../../shared/logic/chartHtml";
 import {
   computeColumnStats,
   dataFrameToCsv,
@@ -1202,11 +1210,17 @@ interface ParsedSeries {
   name: string;
   values: (number | null)[];
   tone?: Tone;
+  color?: string;
+  type?: "bar" | "line" | "area";
+  yAxis?: "left" | "right";
   dashed?: boolean;
   lineDash?: string | null;
   strokeWidth?: number;
   fillOpacity?: number;
   pointRadius?: number;
+  lower?: (number | null)[];
+  upper?: (number | null)[];
+  sizes?: (number | null)[];
 }
 
 function seriesFillColor(theme: Parameters<typeof toneColor>[0], seriesTone: Tone | undefined, index: number): string {
@@ -1238,15 +1252,26 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
         const sw = finiteNumber(entry.strokeWidth);
         const fo = finiteNumber(entry.fillOpacity);
         const pr = finiteNumber(entry.pointRadius);
+        const rawType = optionalText(entry.type);
+        const seriesType = rawType === "bar" || rawType === "line" || rawType === "area" ? rawType : undefined;
+        const rawAxis = optionalText(entry.yAxis);
+        const yAxis = rawAxis === "right" ? "right" : rawAxis === "left" ? "left" : undefined;
+        const color = optionalText(entry.color) ?? undefined;
         return {
           name,
           values: entry.values.map((v) => finiteNumber(v)),
           ...(entry.tone !== undefined ? { tone: tone(entry.tone as never) } : {}),
+          ...(color !== undefined ? { color } : {}),
+          ...(seriesType !== undefined ? { type: seriesType } : {}),
+          ...(yAxis !== undefined ? { yAxis } : {}),
           dashed: typeof entry.dashed === "boolean" ? entry.dashed : undefined,
           ...(entry.lineDash !== undefined ? { lineDash: normalizeLineDash(entry.lineDash) } : {}),
           ...(sw !== null ? { strokeWidth: sw } : {}),
           ...(fo !== null ? { fillOpacity: fo } : {}),
           ...(pr !== null ? { pointRadius: pr } : {}),
+          ...(Array.isArray(entry.lower) ? { lower: entry.lower.map((v) => finiteNumber(v)) } : {}),
+          ...(Array.isArray(entry.upper) ? { upper: entry.upper.map((v) => finiteNumber(v)) } : {}),
+          ...(Array.isArray(entry.sizes) ? { sizes: entry.sizes.map((v) => finiteNumber(v)) } : {}),
         };
       }
       return { name, values: [] };
@@ -1255,10 +1280,42 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
   return [];
 }
 
+function parseChartAnnotations(raw: unknown): ChartAnnotationSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChartAnnotationSpec[] = [];
+  for (const item of raw) {
+    if (!isObject(item)) continue;
+    const yVal = finiteNumber(item.y);
+    const yMin = finiteNumber(item.yMin);
+    const yMax = finiteNumber(item.yMax);
+    const xVal =
+      typeof item.x === "number" && Number.isFinite(item.x)
+        ? item.x
+        : typeof item.x === "string" && item.x.trim() !== ""
+          ? item.x
+          : undefined;
+    if (yVal === null && xVal === undefined && (yMin === null || yMax === null)) continue;
+    const label = optionalText(item.label) ?? undefined;
+    const rawAxis = optionalText(item.yAxis);
+    out.push({
+      ...(yVal !== null ? { y: yVal } : {}),
+      ...(xVal !== undefined ? { x: xVal } : {}),
+      ...(yMin !== null ? { yMin } : {}),
+      ...(yMax !== null ? { yMax } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(item.tone !== undefined ? { tone: tone(item.tone as never) } : {}),
+      ...(typeof item.dashed === "boolean" ? { dashed: item.dashed } : {}),
+      ...(rawAxis === "right" ? { yAxis: "right" as const } : {}),
+    });
+  }
+  return out;
+}
+
 function chartSpecInfo(props: Props, series: ParsedSeries[]): ChartSpecInfo {
   const rawType = text(props.type);
   const type = CHART_TYPES.find((t) => t === rawType) ?? "bar";
   const unit = optionalText(props.unit) ?? "";
+  const y2Unit = optionalText(props.y2Unit) ?? undefined;
   const height = Math.round(Math.min(560, Math.max(150, finiteNumber(props.height) ?? 260)));
   const allDashed = props.dashed === true;
   const globalLineDash = props.lineDash !== undefined ? normalizeLineDash(props.lineDash) : undefined;
@@ -1271,7 +1328,16 @@ function chartSpecInfo(props: Props, series: ParsedSeries[]): ChartSpecInfo {
       ? true
       : showValuesRaw === false
         ? false
-        : type === "pie" || type === "funnel" || type === "heatmap";
+        : type === "pie" || type === "funnel" || type === "heatmap" || type === "waterfall";
+  const yMin = finiteNumber(props.yMin) ?? undefined;
+  const yMax = finiteNumber(props.yMax) ?? undefined;
+  const yScale = optionalText(props.yScale) === "log" ? "log" : undefined;
+  const y2Min = finiteNumber(props.y2Min) ?? undefined;
+  const y2Max = finiteNumber(props.y2Max) ?? undefined;
+  const y2Scale = optionalText(props.y2Scale) === "log" ? "log" : undefined;
+  const xScale = optionalText(props.xScale) === "log" ? "log" : undefined;
+  const bins = finiteNumber(props.bins) ?? undefined;
+  const annotations = parseChartAnnotations(props.annotations);
   return {
     type,
     labels: list(props.labels).map((l) => text(l)),
@@ -1281,6 +1347,9 @@ function chartSpecInfo(props: Props, series: ParsedSeries[]): ChartSpecInfo {
       return {
         name: s.name,
         tone: s.tone,
+        ...(s.color !== undefined ? { color: s.color } : {}),
+        ...(s.type !== undefined ? { type: s.type } : {}),
+        ...(s.yAxis !== undefined ? { yAxis: s.yAxis } : {}),
         dashed,
         ...(lineDash !== undefined ? { lineDash } : {}),
         ...(s.strokeWidth !== undefined || globalStrokeWidth !== undefined
@@ -1293,12 +1362,17 @@ function chartSpecInfo(props: Props, series: ParsedSeries[]): ChartSpecInfo {
           ? { pointRadius: s.pointRadius ?? globalPointRadius }
           : {}),
         values: s.values,
+        ...(s.lower !== undefined ? { lower: s.lower } : {}),
+        ...(s.upper !== undefined ? { upper: s.upper } : {}),
+        ...(s.sizes !== undefined ? { sizes: s.sizes } : {}),
       };
     }),
     unit,
+    ...(y2Unit !== undefined ? { y2Unit } : {}),
     title: optionalText(props.title),
     xLabel: optionalText(props.xLabel),
     yLabel: optionalText(props.yLabel) ?? (unit || null),
+    ...(optionalText(props.y2Label) !== null ? { y2Label: optionalText(props.y2Label) } : {}),
     stacked: props.stacked === true,
     donut: props.donut === true,
     smooth: props.smooth === true,
@@ -1308,6 +1382,19 @@ function chartSpecInfo(props: Props, series: ParsedSeries[]): ChartSpecInfo {
     showGrid: props.showGrid !== false,
     ...(typeof props.showLegend === "boolean" ? { showLegend: props.showLegend } : {}),
     tooltip: props.tooltip !== false,
+    ...(typeof props.crosshair === "boolean" ? { crosshair: props.crosshair } : {}),
+    ...(yMin !== undefined ? { yMin } : {}),
+    ...(yMax !== undefined ? { yMax } : {}),
+    ...(yScale !== undefined ? { yScale } : {}),
+    ...(y2Min !== undefined ? { y2Min } : {}),
+    ...(y2Max !== undefined ? { y2Max } : {}),
+    ...(y2Scale !== undefined ? { y2Scale } : {}),
+    ...(xScale !== undefined ? { xScale } : {}),
+    ...(bins !== undefined ? { bins } : {}),
+    ...(props.trendline === true ? { trendline: true } : {}),
+    ...(props.identityLine === true ? { identityLine: true } : {}),
+    ...(props.diverging === true ? { diverging: true } : {}),
+    ...(annotations.length > 0 ? { annotations } : {}),
   };
 }
 
@@ -1319,8 +1406,130 @@ export function Chart({ props }: { props: Props }) {
   return <ChartNative spec={spec} />;
 }
 
-/** Web/desktop: each type is a real SVG chart inside the theme-injecting sandbox iframe. */
-function ChartSandbox({ spec }: { spec: ChartSpecInfo }) {
+function chartThemeVars(theme: ReturnType<typeof useUiRuntime>["theme"]): Record<string, string> {
+  return {
+    "--foreground": theme.colors.foreground,
+    "--muted-foreground": theme.colors.foregroundMuted,
+    "--background": theme.colors.surface0,
+    "--card": theme.colors.surface1,
+    "--border": theme.colors.border,
+    "--muted": theme.colors.surface2,
+    "--primary": theme.colors.accent,
+    "--primary-foreground": theme.colors.accentForeground,
+    "--success": theme.colors.statusSuccess,
+    "--warning": theme.colors.statusWarning,
+    "--destructive": theme.colors.statusDanger,
+  };
+}
+
+interface BrowserGlobals {
+  document?: {
+    createElement: (tag: string) => {
+      href?: string;
+      download?: string;
+      width?: number;
+      height?: number;
+      click?: () => void;
+      getContext?: (ctx: "2d") => {
+        fillStyle: string;
+        fillRect: (x: number, y: number, w: number, h: number) => void;
+        scale: (x: number, y: number) => void;
+        drawImage: (img: unknown, x: number, y: number, w: number, h: number) => void;
+      } | null;
+      toBlob?: (cb: (blob: unknown) => void, type: string) => void;
+    };
+    body: {
+      appendChild: (node: unknown) => void;
+      removeChild: (node: unknown) => void;
+    };
+  };
+  URL?: {
+    createObjectURL: (blob: unknown) => string;
+    revokeObjectURL: (url: string) => void;
+  };
+  Blob?: new (parts: unknown[], opts?: { type?: string }) => unknown;
+  Image?: new () => {
+    onload: (() => void) | null;
+    onerror: (() => void) | null;
+    src: string;
+  };
+}
+
+function downloadBlob(blob: unknown, filename: string): void {
+  const g = globalThis as unknown as BrowserGlobals;
+  if (!g.document || !g.URL) return;
+  const url = g.URL.createObjectURL(blob);
+  const a = g.document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  g.document.body.appendChild(a);
+  a.click?.();
+  g.document.body.removeChild(a);
+  setTimeout(() => g.URL?.revokeObjectURL(url), 1000);
+}
+
+function exportChartSvgFile(spec: ChartSpecInfo, theme: ReturnType<typeof useUiRuntime>["theme"]): boolean {
+  const g = globalThis as unknown as BrowserGlobals;
+  const svgStr = buildStandaloneChartSvg(spec, chartThemeVars(theme));
+  if (!svgStr || !g.Blob) return false;
+  const slug = (spec.title ?? spec.type).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chart";
+  downloadBlob(new g.Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }), `${slug}.svg`);
+  return true;
+}
+
+function exportChartPngFile(
+  spec: ChartSpecInfo,
+  theme: ReturnType<typeof useUiRuntime>["theme"],
+  onDone: (ok: boolean) => void,
+): void {
+  const g = globalThis as unknown as BrowserGlobals;
+  const svgStr = buildStandaloneChartSvg(spec, chartThemeVars(theme));
+  if (!svgStr || !g.document || !g.Image || !g.Blob || !g.URL) {
+    onDone(false);
+    return;
+  }
+  const slug = (spec.title ?? spec.type).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chart";
+  const vbMatch = svgStr.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+  const w = vbMatch ? Math.round(Number(vbMatch[1])) : 720;
+  const h = vbMatch ? Math.round(Number(vbMatch[2])) : spec.height;
+  const scale = 2;
+  const img = new g.Image();
+  const svgBlob = new g.Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
+  const url = g.URL.createObjectURL(svgBlob);
+  img.onload = () => {
+    try {
+      const canvas = g.document!.createElement("canvas");
+      canvas.width = w * scale;
+      canvas.height = h * scale;
+      const ctx = canvas.getContext?.("2d");
+      if (ctx && canvas.toBlob) {
+        ctx.fillStyle = theme.colors.surface0;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob((png: unknown) => {
+          if (png) {
+            downloadBlob(png, `${slug}.png`);
+            onDone(true);
+          } else {
+            onDone(false);
+          }
+        }, "image/png");
+      } else {
+        onDone(false);
+      }
+    } finally {
+      g.URL?.revokeObjectURL(url);
+    }
+  };
+  img.onerror = () => {
+    g.URL?.revokeObjectURL(url);
+    onDone(false);
+  };
+  img.src = url;
+}
+
+function ChartIframe({ spec }: { spec: ChartSpecInfo }) {
   const { theme } = useUiRuntime();
   const containerRef = useRef<View>(null);
   const controllerRef = useRef<SandboxedIframeController | null>(null);
@@ -1369,6 +1578,127 @@ function ChartSandbox({ spec }: { spec: ChartSpecInfo }) {
     >
       <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
       {error !== null ? <ErrorLine message={error} /> : null}
+    </View>
+  );
+}
+
+/** Web/desktop: SVG chart with toolbar (Export SVG / PNG & Fullscreen Expand modal). */
+function ChartSandbox({ spec }: { spec: ChartSpecInfo }) {
+  const { theme } = useUiRuntime();
+  const toast = useToast();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const [expanded, setExpanded] = useState(false);
+  const webCursor = Platform.OS === "web" ? ({ cursor: "pointer" } as Record<string, unknown>) : null;
+
+  const toolbarBtnStyle = (state: { pressed: boolean; hovered?: boolean }) => [
+    {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 6,
+      backgroundColor: state.hovered ? theme.colors.surface1 : theme.colors.surface2,
+      borderWidth: 1,
+      borderColor: state.hovered ? theme.colors.accent : theme.colors.border,
+      opacity: state.pressed ? 0.8 : 1,
+    },
+    webCursor as never,
+  ];
+
+  const handleSvg = () => {
+    if (exportChartSvgFile(spec, theme)) {
+      toast.show("SVG downloaded");
+    }
+  };
+
+  const handlePng = () => {
+    exportChartPngFile(spec, theme, (ok) => {
+      if (ok) toast.show("PNG downloaded");
+    });
+  };
+
+  const expandedSpec = useMemo<ChartSpecInfo>(
+    () => ({
+      ...spec,
+      height: Math.min(540, Math.max(340, Math.round(winHeight * 0.62))),
+      width: Math.min(960, Math.max(480, Math.round(winWidth * 0.84))),
+    }),
+    [spec, winWidth, winHeight],
+  );
+
+  return (
+    <View style={{ width: "100%", gap: 4 }}>
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6 }}>
+        <Pressable accessibilityRole="button" onPress={handleSvg} style={(s) => toolbarBtnStyle(s as never)}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>SVG</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={handlePng} style={(s) => toolbarBtnStyle(s as never)}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>PNG</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setExpanded(true)}
+          style={(s) => toolbarBtnStyle(s as never)}
+        >
+          <Icon name="Maximize2" size={12} color={theme.colors.foreground} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>Expand</Text>
+        </Pressable>
+      </View>
+
+      <ChartIframe spec={spec} />
+
+      {expanded ? (
+        <RNModal visible transparent animationType="fade" onRequestClose={() => setExpanded(false)}>
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: "rgba(0,0,0,0.65)",
+              justifyContent: "center",
+              alignItems: "center",
+              padding: 20,
+            }}
+          >
+            <View
+              style={{
+                width: Math.min(winWidth - 40, 1080),
+                maxHeight: winHeight - 48,
+                borderRadius: 12,
+                backgroundColor: theme.colors.surface0,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                padding: 16,
+                gap: 12,
+              }}
+            >
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600", flex: 1 }}>
+                  {spec.title ?? `Chart (${spec.type})`}
+                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Pressable accessibilityRole="button" onPress={handleSvg} style={(s) => toolbarBtnStyle(s as never)}>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "600" }}>SVG</Text>
+                  </Pressable>
+                  <Pressable accessibilityRole="button" onPress={handlePng} style={(s) => toolbarBtnStyle(s as never)}>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "600" }}>PNG</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setExpanded(false)}
+                    style={(s) => toolbarBtnStyle(s as never)}
+                  >
+                    <Icon name="X" size={14} color={theme.colors.foreground} />
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "600" }}>Close</Text>
+                  </Pressable>
+                </View>
+              </View>
+              <ScrollView>
+                <ChartIframe spec={expandedSpec} />
+              </ScrollView>
+            </View>
+          </View>
+        </RNModal>
+      ) : null}
     </View>
   );
 }
