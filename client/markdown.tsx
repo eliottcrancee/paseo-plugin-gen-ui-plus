@@ -17,26 +17,29 @@ export function MathFormula({
   display?: boolean;
 }) {
   const webSupported = canRenderWebIframe();
-  const containerRef = useRef<View | null>(null);
+  const [hostEl, setHostEl] = useState<unknown>(null);
   const controllerRef = useRef<SandboxedIframeController | null>(null);
   const [height, setHeight] = useState(display ? 38 : 26);
   const html = useMemo(() => buildMathHtml(latex, display), [latex, display]);
   const themeKey = themeVarsKey(theme);
+  const latestRef = useRef({ html, theme });
+  latestRef.current = { html, theme };
 
   useEffect(() => {
-    if (!webSupported || !containerRef.current) return;
-    const ctrl = createSandboxedIframeController(containerRef.current, {
+    if (!webSupported || !hostEl) return;
+    const ctrl = createSandboxedIframeController(hostEl, {
       height: display ? 38 : 26,
       minHeight: 22,
       onHeight: (h) => setHeight(Math.max(22, h)),
       onError: () => {},
     });
     controllerRef.current = ctrl;
+    ctrl.update(latestRef.current.html, latestRef.current.theme, display ? 38 : 26);
     return () => {
       ctrl.destroy();
       controllerRef.current = null;
     };
-  }, [webSupported, display]);
+  }, [webSupported, hostEl, display]);
 
   useEffect(() => {
     if (!webSupported) return;
@@ -56,7 +59,7 @@ export function MathFormula({
           width: "100%",
         }}
       >
-        <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
+        <View ref={setHostEl as never} style={{ width: "100%", height, minHeight: 22 }} />
       </View>
     );
   }

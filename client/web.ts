@@ -53,6 +53,7 @@ interface WebFetchResponse {
 interface WebContainerElement {
   innerHTML: string;
   appendChild(child: WebIframeElement): void;
+  getBoundingClientRect?: () => { width: number; height: number };
 }
 
 interface WebMessageEvent {
@@ -279,6 +280,11 @@ schedule();
 if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",attach);}else{attach();}
 addEventListener("load",schedule);
 addEventListener("resize",schedule);
+if(typeof IntersectionObserver==="function"){
+try{var io=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++){if(es[i].isIntersecting){last=-1;schedule();}}});io.observe(document.documentElement);}catch(_e){}
+}
+setTimeout(schedule,80);
+setTimeout(schedule,300);
 addEventListener("error",function(e){post({type:"error",message:String(e.message||"Script error")});});
 })();`;
 
@@ -310,6 +316,15 @@ function buildSrcdoc(html: string, theme: PluginTheme): string {
   const styleTheme = '<style id="genui-theme">:root{' + vars + "}</style>";
   const scriptBoot = "<script>" + BOOTSTRAP + "</script>";
   return [doctype, metaCsp, metaVp, styleBase, styleTheme, scriptBoot, html].join("\n");
+}
+
+/** Reads a mounted web host element's current CSS pixel width synchronously, or null if unavailable. */
+export function measureElementWidth(hostRef: unknown): number | null {
+  if (Platform.OS !== "web" || !hostRef || typeof hostRef !== "object") return null;
+  const el = hostRef as WebContainerElement;
+  if (typeof el.getBoundingClientRect !== "function") return null;
+  const w = el.getBoundingClientRect().width;
+  return Number.isFinite(w) && w > 0 ? w : null;
 }
 
 export interface SandboxedIframeController {
@@ -356,6 +371,22 @@ export function createSandboxedIframeController(
   container.appendChild(iframe);
 
   let lastSrcdoc = "";
+  let pendingSrcdoc: string | null = null;
+  let pendingMinHeight: number | undefined;
+  let lastWriteAt = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  const commitWrite = (srcdoc: string, minHeight?: number) => {
+    if (destroyed || srcdoc === lastSrcdoc) return;
+    const isInitial = lastSrcdoc === "";
+    lastSrcdoc = srcdoc;
+    lastWriteAt = Date.now();
+    if (isInitial && minHeight !== undefined) {
+      iframe.style.height = `${minHeight}px`;
+    }
+    iframe.srcdoc = srcdoc;
+  };
 
   const onMessage = (event: WebMessageEvent) => {
     if (event.source !== iframe.contentWindow) return;
@@ -376,16 +407,48 @@ export function createSandboxedIframeController(
 
   return {
     update(html: string, theme: PluginTheme, minHeight?: number) {
+      if (destroyed) return;
       const nextSrcdoc = buildSrcdoc(html, theme);
-      if (nextSrcdoc === lastSrcdoc) return;
-      const isInitial = lastSrcdoc === "";
-      lastSrcdoc = nextSrcdoc;
-      if (isInitial && minHeight !== undefined) {
-        iframe.style.height = `${minHeight}px`;
+      if (nextSrcdoc === lastSrcdoc) {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        pendingSrcdoc = null;
+        return;
       }
-      iframe.srcdoc = nextSrcdoc;
+      // First paint is always immediate; coalesce rapid streaming/resize updates so we never abort in-flight loads.
+      const elapsed = Date.now() - lastWriteAt;
+      if (lastSrcdoc === "" || elapsed >= 120) {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        pendingSrcdoc = null;
+        commitWrite(nextSrcdoc, minHeight);
+        return;
+      }
+      pendingSrcdoc = nextSrcdoc;
+      pendingMinHeight = minHeight;
+      if (flushTimer === null) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          if (pendingSrcdoc !== null) {
+            const doc = pendingSrcdoc;
+            const mh = pendingMinHeight;
+            pendingSrcdoc = null;
+            commitWrite(doc, mh);
+          }
+        }, 120 - elapsed);
+      }
     },
     destroy() {
+      destroyed = true;
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pendingSrcdoc = null;
       web.window?.removeEventListener("message", onMessage);
       iframe.remove();
     },

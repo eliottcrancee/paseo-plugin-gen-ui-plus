@@ -29,7 +29,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Modal as RNModal, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../shared/logic/calendarMath";
 import { formatShare, funnelStages, percentages, pieSlices } from "../../shared/logic/chartMath";
-import { canRenderWebIframe, createSandboxedIframeController, themeVarsKey, type SandboxedIframeController } from "../web";
+import {
+  canRenderWebIframe,
+  createSandboxedIframeController,
+  measureElementWidth,
+  themeVarsKey,
+  type SandboxedIframeController,
+} from "../web";
 import { buildTree, defaultExpanded, timelineEntries, visibleRows } from "../../shared/logic/content-model";
 import {
   addMonths,
@@ -1531,52 +1537,76 @@ function exportChartPngFile(
 
 function ChartIframe({ spec }: { spec: ChartSpecInfo }) {
   const { theme } = useUiRuntime();
-  const containerRef = useRef<View>(null);
+  const [hostEl, setHostEl] = useState<unknown>(null);
   const controllerRef = useRef<SandboxedIframeController | null>(null);
   const [height, setHeight] = useState(spec.height);
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Sync baseline height if spec.height or chart type changes (e.g., switching Gallery items or Expand).
+  useEffect(() => {
+    setHeight(spec.height);
+  }, [spec.height, spec.type]);
+
+  const effectiveWidth = spec.width ?? measuredWidth ?? undefined;
   const sizedSpec = useMemo<ChartSpecInfo>(
-    () => (measuredWidth === null ? spec : { ...spec, width: measuredWidth }),
-    [spec, measuredWidth],
+    () => (effectiveWidth === undefined ? spec : { ...spec, width: effectiveWidth }),
+    [spec, effectiveWidth],
   );
   const html = useMemo(() => buildChartHtml(sizedSpec), [sizedSpec]);
   const themeKey = themeVarsKey(theme);
+  const latestRef = useRef({ html, theme });
+  latestRef.current = { html, theme };
 
-  // Mount a single persistent iframe once to avoid blank-flash flicker during streaming.
+  // Callback ref guarantees we attach even inside Modals, Tabs, Details, or virtualized lists,
+  // and read the true container width synchronously before the very first srcdoc write.
+  const handleRef = React.useCallback((node: unknown) => {
+    setHostEl(node);
+    if (node) {
+      const w = measureElementWidth(node);
+      if (w !== null) {
+        const snapped = Math.max(220, Math.min(1200, Math.round(w / 40) * 40));
+        setMeasuredWidth((prev) => (prev === snapped ? prev : snapped));
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    if (!containerRef.current) return;
-    const ctrl = createSandboxedIframeController(containerRef.current, {
+    if (!hostEl) return;
+    const ctrl = createSandboxedIframeController(hostEl, {
       height: spec.height,
+      minHeight: Math.min(150, spec.height),
       onHeight: setHeight,
       onError: setError,
     });
     controllerRef.current = ctrl;
+    // Immediately write the latest compiled chart HTML on attach so it never waits for another render.
+    ctrl.update(latestRef.current.html, latestRef.current.theme, spec.height);
     return () => {
       ctrl.destroy();
       controllerRef.current = null;
     };
-  }, []);
+  }, [hostEl]);
 
   useEffect(() => {
     setError(null);
     controllerRef.current?.update(html, theme);
-  }, [html, themeKey, measuredWidth]);
+  }, [html, themeKey, effectiveWidth]);
 
   return (
     <View
       style={{ width: "100%", gap: 4 }}
       onLayout={(e) => {
+        if (spec.width !== undefined) return;
         const rawW = e.nativeEvent.layout.width;
         if (rawW > 0) {
-          // Quantize to 20px steps so subpixel layout jitters don't trigger unnecessary redraws.
-          const snapped = Math.max(220, Math.min(1200, Math.round(rawW / 20) * 20));
+          // Quantize to 40px steps so minor scrollbar/layout jitters don't trigger iframe reloads.
+          const snapped = Math.max(220, Math.min(1200, Math.round(rawW / 40) * 40));
           setMeasuredWidth((prev) => (prev === snapped ? prev : snapped));
         }
       }}
     >
-      <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
+      <View ref={handleRef as never} style={{ width: "100%", height, minHeight: spec.height }} />
       {error !== null ? <ErrorLine message={error} /> : null}
     </View>
   );

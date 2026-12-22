@@ -1417,11 +1417,11 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
   if (isHexbin) {
     const cbX = f.left + f.plotW + 14;
     const cbW = 12;
-    const useLogDensity = hexMaxCount >= 4;
+    const useLogTicks = hexMaxCount >= 10;
     parts.push(
       `<rect x="${r2(cbX)}" y="${f.top}" width="${cbW}" height="${r2(f.plotH)}" fill="url(#g-viridis)" stroke="var(--border)" stroke-width="1"/>`,
     );
-    if (useLogDensity) {
+    if (useLogTicks) {
       const maxExp = Math.floor(Math.log10(hexMaxCount));
       const logMax = Math.log10(hexMaxCount);
       for (let exp = 0; exp <= maxExp; exp++) {
@@ -1438,8 +1438,24 @@ function scatterSvg(spec: ChartSpecInfo): { svgMarkup: string; extraHtml: string
     } else {
       const topLabel = String(hexMaxCount);
       parts.push(
-        `<text x="${r2(cbX + cbW + 5)}" y="${r2(f.top + f.plotH + 3)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">1</text>`,
-        `<text x="${r2(cbX + cbW + 5)}" y="${r2(f.top + 6)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">${esc(topLabel)}</text>`,
+        `<line x1="${r2(cbX + cbW)}" y1="${r2(f.top + f.plotH)}" x2="${r2(cbX + cbW + 4)}" y2="${r2(f.top + f.plotH)}" stroke="var(--muted-foreground)" stroke-width="1"/>`,
+        `<text x="${r2(cbX + cbW + 6)}" y="${r2(f.top + f.plotH + 3)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">1</text>`,
+      );
+      if (hexMaxCount >= 4) {
+        const midVal = Math.round(hexMaxCount / 2);
+        const midY = f.top + f.plotH * 0.5;
+        parts.push(
+          `<line x1="${r2(cbX + cbW)}" y1="${r2(midY)}" x2="${r2(cbX + cbW + 4)}" y2="${r2(midY)}" stroke="var(--muted-foreground)" stroke-width="1"/>`,
+          `<text x="${r2(cbX + cbW + 6)}" y="${r2(midY + 3)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">${midVal}</text>`,
+        );
+      }
+      if (hexMaxCount > 1) {
+        parts.push(
+          `<line x1="${r2(cbX + cbW)}" y1="${f.top}" x2="${r2(cbX + cbW + 4)}" y2="${f.top}" stroke="var(--muted-foreground)" stroke-width="1"/>`,
+          `<text x="${r2(cbX + cbW + 6)}" y="${r2(f.top + 6)}" text-anchor="start" font-size="9.5" fill="var(--muted-foreground)">${esc(topLabel)}</text>`,
+        );
+      }
+      parts.push(
         `<text transform="translate(${r2(f.width - 10)} ${r2(f.top + f.plotH / 2)}) rotate(-90)" text-anchor="middle" font-size="10.5" fill="var(--muted-foreground)">N points</text>`,
       );
     }

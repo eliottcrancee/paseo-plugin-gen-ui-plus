@@ -380,4 +380,63 @@ describe("chart html", () => {
       expect(html, type).not.toMatch(/NaN|undefined|Infinity/);
     }
   });
+
+  it("handles degenerate edge cases cleanly across hexbin, boxplot, histogram, waterfall, combo, and log scales", () => {
+    // Identical points in hexbin (count=12 -> log ticks 10^0 and 10^1; ssTot=0 -> no NaN)
+    const samePts = buildChartHtml(
+      spec({
+        type: "hexbin",
+        labels: Array(12).fill("5"),
+        series: [line("Pred", Array(12).fill(5))],
+        identityLine: true,
+        trendline: true,
+      }),
+    );
+    expect(samePts).toContain("10<tspan");
+    expect(samePts).not.toMatch(/NaN|undefined|Infinity/);
+
+    // Medium density hexbin (maxCount=6 -> integer ticks 1, 3, 6 instead of single 10^0)
+    const medPts = buildChartHtml(
+      spec({
+        type: "hexbin",
+        labels: ["1", "1", "1", "1", "1", "1", "10"],
+        series: [line("Pred", [1, 1, 1, 1, 1, 1, 10])],
+      }),
+    );
+    expect(medPts).toContain(">6<");
+    expect(medPts).toContain("N points");
+    expect(medPts).not.toMatch(/NaN|undefined|Infinity/);
+
+    // Negative values in hexbin + identityLine
+    const negHex = buildChartHtml(
+      spec({
+        type: "hexbin",
+        labels: ["-50", "-20", "0", "25", "60"],
+        series: [line("Pred", [-48, -18, 2, 22, 55])],
+        identityLine: true,
+        trendline: true,
+      }),
+    );
+    expect(negHex).not.toMatch(/NaN|undefined|Infinity/);
+
+    // Single/identical values in boxplot & histogram
+    const degBox = buildChartHtml(spec({ type: "boxplot", labels: [], series: [line("Flat", [42, 42, 42])] }));
+    const degHist = buildChartHtml(spec({ type: "histogram", labels: [], series: [line("Flat", [7, 7, 7])] }));
+    const negWf = buildChartHtml(
+      spec({ type: "waterfall", labels: ["Loss A", "Loss B", "Total"], series: [line("W", [-10, -20, -30])] }),
+    );
+    const rightOnly = buildChartHtml(
+      spec({
+        type: "line",
+        labels: ["A", "B", "C"],
+        series: [line("RightOnly", [10, 20, 30], { yAxis: "right" })],
+        yScale: "log",
+        annotations: [{ y: 0, label: "Zero", tone: "warn" }],
+      }),
+    );
+    for (const html of [degBox, degHist, negWf, rightOnly]) {
+      expect(html).toContain("<svg");
+      expect(html).not.toMatch(/NaN|undefined|Infinity/);
+    }
+  });
 });

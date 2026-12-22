@@ -433,27 +433,30 @@ export function AppBlockView({
   complete: boolean;
   theme: PluginTheme;
 }) {
-  const containerRef = useRef<View | null>(null);
+  const [hostEl, setHostEl] = useState<unknown>(null);
   const controllerRef = useRef<SandboxedIframeController | null>(null);
   const [height, setHeight] = useState(360);
   const [error, setError] = useState<string | null>(null);
   const webSupported = canRenderWebIframe();
   const themeKey = themeVarsKey(theme);
+  const latestRef = useRef({ html, theme });
+  latestRef.current = { html, theme };
 
   useEffect(() => {
-    if (!complete || !webSupported || !containerRef.current) return;
-    const ctrl = createSandboxedIframeController(containerRef.current, {
+    if (!complete || !webSupported || !hostEl) return;
+    const ctrl = createSandboxedIframeController(hostEl, {
       height: 360,
       minHeight: 80,
       onHeight: setHeight,
       onError: setError,
     });
     controllerRef.current = ctrl;
+    ctrl.update(latestRef.current.html, latestRef.current.theme, 360);
     return () => {
       ctrl.destroy();
       controllerRef.current = null;
     };
-  }, [complete, webSupported]);
+  }, [complete, webSupported, hostEl]);
 
   useEffect(() => {
     if (!complete || !webSupported) return;
@@ -490,7 +493,7 @@ export function AppBlockView({
         }}
       >
         {webSupported ? (
-          <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
+          <View ref={setHostEl as never} style={{ width: "100%", height, minHeight: 80 }} />
         ) : (
           <View style={{ gap: 6 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
